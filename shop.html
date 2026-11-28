@@ -1183,7 +1183,7 @@
         <!-- Panel 3: Confirmation -->
         <div class="co-panel" id="coPanel3">
           <div class="order-confirm">
-            <div class="order-check"><i class="fa-solid fa-check"></i></div>
+            <div class="order-check" id="coCheckIcon"><i class="fa-solid fa-check"></i></div>
             <div class="order-num-pill" onclick="copyOrderRef()" title="Click to copy order reference">
               <span id="coOrderNum">LT-SHOP-2026-0000</span>
               <i class="fa-regular fa-copy" style="font-size:1rem; opacity:0.8;"></i>
@@ -1191,7 +1191,7 @@
             <div id="coReceiptPill" style="display:none; margin:0.35rem auto 0.75rem; font-family:monospace; font-weight:700; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.3); color:#10b981; padding:0.35rem 0.85rem; border-radius:8px; font-size:0.85rem; width:fit-content; align-items:center; gap:0.4rem;">
               <i class="fa-solid fa-receipt"></i> <span id="coReceiptLabel">Receipt Code:</span> <span id="coReceiptValue">—</span>
             </div>
-            <p style="font-size:1.15rem;font-weight:700;color:var(--text-primary);margin-bottom:.25rem;font-family:var(--font-serif);letter-spacing:0.02em;">Order Placed Successfully</p>
+            <p id="coConfirmHeading" style="font-size:1.15rem;font-weight:700;color:var(--text-primary);margin-bottom:.25rem;font-family:var(--font-serif);letter-spacing:0.02em;">Order Placed Successfully</p>
             <p class="order-eta" id="coEta">Estimated delivery: 3–5 business days</p>
             <div class="order-items-mini" id="coItemsList"></div>
             <div style="display:flex; justify-content:center; gap:0.75rem; margin-top:1.25rem; margin-bottom:1.5rem; flex-wrap:wrap;">
@@ -1410,6 +1410,23 @@
     }
   }
 
+  let SHOP_CONFIG = { receiver_phone: '0702588886', has_live_daraja: false, has_live_card: false, allow_simulation: false };
+
+  async function syncShopConfig() {
+    try {
+      const res = await fetch('/api/shop/config');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.ok) {
+        SHOP_CONFIG = data;
+        const note = document.getElementById('stkNote');
+        if (note && !data.has_live_daraja && !data.allow_simulation) {
+          note.innerHTML = 'Instant STK Push is undergoing live Safaricom activation. Use <strong>Option 2 (Direct Send Money to 0702588886)</strong> below or Cash on Delivery.';
+        }
+      }
+    } catch (_e) {}
+  }
+
   /* =====================================================
      STATE
      ===================================================== */
@@ -1550,8 +1567,12 @@
   }
 
   function printCurrentOrderReceipt() {
-    const confirmedItems = [...cart];
-    const orderData = {
+    const snap = lastConfirmedOrderSnapshot;
+    const confirmedItems = snap ? snap.items : cart.map(item => {
+      const p = PRODUCTS.find(x => x.id === item.id);
+      return { id: item.id, name: p ? p.name : 'Product', price: p ? p.price : 0, qty: item.qty };
+    });
+    const orderData = snap || {
       ref: currentOrderRef || ('LT-SHOP-' + new Date().getFullYear() + '-' + String(Math.floor(1000 + Math.random() * 9000))),
       customer_name: (document.getElementById('coFName')?.value.trim() + ' ' + document.getElementById('coLName')?.value.trim()).trim(),
       customer_email: document.getElementById('coEmail')?.value.trim(),
@@ -1564,13 +1585,16 @@
       delivery: getDeliveryFee(),
       total: getSubtotal() + getDeliveryFee(),
       payment_method: selectedPayment,
-      payment_status: selectedPayment === 'cash' ? 'pending' : 'paid',
-      mpesa_receipt: lastConfirmedReceipt || (selectedPayment === 'cash' ? 'CASH ON DELIVERY' : 'PAID'),
-      status: 'Processing',
+      payment_status: selectedPayment === 'cash' ? 'pending' : (lastOrderPaymentState === 'pending_review' ? 'processing' : 'paid'),
+      mpesa_receipt: lastOrderPaymentState === 'paid' ? (lastConfirmedReceipt || 'PAID') : null,
+      submitted_receipt: lastOrderPaymentState === 'pending_review' ? lastConfirmedReceipt : null,
+      manual_verification_status: lastOrderPaymentState === 'pending_review' ? 'pending_review' : null,
+      status: lastOrderPaymentState === 'paid' ? 'Confirmed' : 'Processing',
       created_at: new Date().toISOString()
     };
     sessionStorage.setItem('logictech_receipt_data', JSON.stringify(orderData));
-    window.open('receipt.html?ref=' + encodeURIComponent(orderData.ref), '_blank');
+    const tokenParam = orderData.access_token ? '&token=' + encodeURIComponent(orderData.access_token) : '';
+    window.open('receipt.html?ref=' + encodeURIComponent(orderData.ref) + tokenParam, '_blank');
   }
 
   function copyOrderRef() {
@@ -1636,7 +1660,8 @@
   }
 
   function getDeliveryFee() {
-    const zone = document.getElementById('deliveryZone').value;
+    const zoneEl = document.getElementById('deliveryZone');
+    const zone = zoneEl ? zoneEl.value : 'free';
     const subtotal = cart.reduce((s, x) => {
       const p = PRODUCTS.find(pr => pr.id === x.id);
       return s + (p ? p.price * x.qty : 0);
@@ -1644,7 +1669,8 @@
     if (subtotal >= 10000 && zone === 'free') return 0;
     if (zone === 'nairobi') return 300;
     if (zone === 'county') return 500;
-    return 0;
+    const selectedCounty = document.getElementById('coCounty')?.value || 'Nairobi';
+    return selectedCounty === 'Nairobi' ? 300 : 500;
   }
 
   function getSubtotal() {
@@ -1796,8 +1822,13 @@
     if (!cart.length) { toast('Your cart is empty', 'error'); return; }
     // Reset state for fresh checkout
     clearInterval(stkPollTimer);
-    currentOrderRef  = null;
-    stkPollAttempts  = 0;
+    currentOrderRef = null;
+    currentOrderAccessToken = null;
+    lastConfirmedOrderSnapshot = null;
+    lastConfirmedReceipt = null;
+    lastOrderPaymentState = 'paid';
+    lastServerTotals = null;
+    stkPollAttempts = 0;
     // Close cart sidebar first
     document.getElementById('cartSidebar').classList.remove('open');
     document.getElementById('cartBackdrop').classList.remove('open');
@@ -1866,19 +1897,67 @@
   }
 
   let lastConfirmedReceipt = null;
+  let lastOrderPaymentState = 'paid';
+  let lastConfirmedOrderSnapshot = null;
+  let lastServerTotals = null;
 
   function renderOrderConfirm() {
-    // Use the real order ref from the API, or a fallback random ref
     const orderId = currentOrderRef || ('LT-SHOP-' + new Date().getFullYear() + '-' + String(Math.floor(1000 + Math.random() * 9000)));
     document.getElementById('coOrderNum').textContent = esc(orderId);
 
     const pill = document.getElementById('coReceiptPill');
+    const lbl = document.getElementById('coReceiptLabel');
     const val = document.getElementById('coReceiptValue');
-    if (pill && val && lastConfirmedReceipt) {
-      val.textContent = esc(lastConfirmedReceipt);
-      pill.style.display = 'inline-flex';
-    } else if (pill) {
-      pill.style.display = 'none';
+    const heading = document.getElementById('coConfirmHeading');
+    const checkIcon = document.getElementById('coCheckIcon');
+
+    if (lastOrderPaymentState === 'pending_review') {
+      if (heading) heading.textContent = 'Order Placed — Payment Verification Pending';
+      if (checkIcon) {
+        checkIcon.style.background = 'rgba(245,158,11,0.16)';
+        checkIcon.style.color = '#f59e0b';
+        checkIcon.innerHTML = '<i class="fa-solid fa-hourglass-half"></i>';
+      }
+      if (pill && val) {
+        if (lbl) lbl.textContent = 'Submitted Code (Reviewing):';
+        pill.style.background = 'rgba(245,158,11,0.12)';
+        pill.style.borderColor = 'rgba(245,158,11,0.35)';
+        pill.style.color = '#f59e0b';
+        val.textContent = esc(lastConfirmedReceipt || 'PENDING');
+        pill.style.display = 'inline-flex';
+      }
+    } else if (lastOrderPaymentState === 'cash') {
+      if (heading) heading.textContent = 'Cash on Delivery Order Confirmed';
+      if (checkIcon) {
+        checkIcon.style.background = 'rgba(201,164,92,0.16)';
+        checkIcon.style.color = 'var(--gold)';
+        checkIcon.innerHTML = '<i class="fa-solid fa-hand-holding-dollar"></i>';
+      }
+      if (pill && val) {
+        if (lbl) lbl.textContent = 'Payment Mode:';
+        pill.style.background = 'rgba(201,164,92,0.12)';
+        pill.style.borderColor = 'rgba(201,164,92,0.35)';
+        pill.style.color = 'var(--gold)';
+        val.textContent = 'PAY ON DELIVERY';
+        pill.style.display = 'inline-flex';
+      }
+    } else {
+      if (heading) heading.textContent = 'Payment Verified & Order Confirmed';
+      if (checkIcon) {
+        checkIcon.style.background = '';
+        checkIcon.style.color = '';
+        checkIcon.innerHTML = '<i class="fa-solid fa-check"></i>';
+      }
+      if (pill && val && lastConfirmedReceipt) {
+        if (lbl) lbl.textContent = 'Verified Receipt Code:';
+        pill.style.background = 'rgba(16,185,129,0.12)';
+        pill.style.borderColor = 'rgba(16,185,129,0.3)';
+        pill.style.color = '#10b981';
+        val.textContent = esc(lastConfirmedReceipt);
+        pill.style.display = 'inline-flex';
+      } else if (pill) {
+        pill.style.display = 'none';
+      }
     }
 
     const waBtn = document.getElementById('coWhatsAppBtn');
@@ -1896,24 +1975,57 @@
     document.getElementById('coEmailConfirm').textContent = esc(email);
 
     // Snapshot cart items before clearing
-    const confirmedItems = [...cart];
-    document.getElementById('coItemsList').innerHTML = confirmedItems.map(item => {
+    const confirmedItems = cart.map(item => {
       const p = PRODUCTS.find(x => x.id === item.id);
-      if (!p) return '';
-      return `
-        <div class="order-item-row">
-          <img class="order-item-img" src="${esc(p.img)}" alt="${esc(p.name)}" loading="lazy" />
-          <span class="order-item-name">${esc(p.name)} ×${item.qty}</span>
-          <span class="order-item-price">${formatKES(p.price * item.qty)}</span>
-        </div>
-      `;
-    }).join('');
+      return {
+        id: item.id,
+        name: p ? p.name : 'Product',
+        price: p ? p.price : 0,
+        qty: item.qty,
+        img: p ? p.img : ''
+      };
+    });
 
-    // Clear cart now that order is confirmed
+    document.getElementById('coItemsList').innerHTML = confirmedItems.map(p => `
+      <div class="order-item-row">
+        <img class="order-item-img" src="${esc(p.img)}" alt="${esc(p.name)}" loading="lazy" />
+        <span class="order-item-name">${esc(p.name)} ×${p.qty}</span>
+        <span class="order-item-price">${formatKES(p.price * p.qty)}</span>
+      </div>
+    `).join('');
+
+    const sub = lastServerTotals ? lastServerTotals.subtotal : getSubtotal();
+    const fee = lastServerTotals ? lastServerTotals.delivery : getDeliveryFee();
+    const tot = lastServerTotals ? lastServerTotals.total : (sub + fee);
+
+    lastConfirmedOrderSnapshot = {
+      ref: orderId,
+      access_token: currentOrderAccessToken,
+      customer_name: (document.getElementById('coFName')?.value.trim() + ' ' + document.getElementById('coLName')?.value.trim()).trim(),
+      customer_email: email,
+      customer_phone: document.getElementById('coPhone')?.value.trim(),
+      county,
+      city: document.getElementById('coCity')?.value.trim(),
+      address: document.getElementById('coAddress')?.value.trim(),
+      items: confirmedItems,
+      subtotal: sub,
+      delivery: fee,
+      total: tot,
+      payment_method: selectedPayment,
+      payment_status: lastOrderPaymentState === 'paid' ? 'paid' : (lastOrderPaymentState === 'pending_review' ? 'processing' : 'pending'),
+      mpesa_receipt: lastOrderPaymentState === 'paid' ? lastConfirmedReceipt : null,
+      submitted_receipt: lastOrderPaymentState === 'pending_review' ? lastConfirmedReceipt : null,
+      manual_verification_status: lastOrderPaymentState === 'pending_review' ? 'pending_review' : null,
+      status: lastOrderPaymentState === 'paid' ? 'Confirmed' : 'Processing',
+      created_at: new Date().toISOString()
+    };
+
+    // Clear cart now that order is confirmed & snapshot saved
     cart = [];
     saveCart();
     renderCartBadge();
     currentOrderRef = null;
+    currentOrderAccessToken = null;
   }
 
   function coStep(dir) {
@@ -1970,7 +2082,7 @@
       toast('Connecting to secure card payment gateway…', 'info');
       const res = await apiFetch('/api/shop/card/initiate', {
         method: 'POST',
-        body: JSON.stringify({ order_ref: currentOrderRef })
+        body: JSON.stringify({ order_ref: currentOrderRef, access_token: currentOrderAccessToken })
       });
 
       if (res.payment_url) {
@@ -1981,6 +2093,7 @@
 
       if (res.ok) {
         lastConfirmedReceipt = res.receipt || 'CARD-AUTHORIZED';
+        lastOrderPaymentState = 'paid';
         toast('Card payment authorized successfully! ✓', 'success');
         setTimeout(() => {
           coCurrentStep = 3;
@@ -2015,6 +2128,7 @@
         currentOrderRef = ref;
       }
       lastConfirmedReceipt = 'CASH ON DELIVERY';
+      lastOrderPaymentState = 'cash';
       toast('Order confirmed! Pay cash upon package delivery. ✓', 'success');
       setTimeout(() => {
         coCurrentStep = 3;
@@ -2031,6 +2145,11 @@
   }
 
   function selectPayment(type) {
+    if (selectedPayment !== type && currentOrderRef) {
+      currentOrderRef = null;
+      currentOrderAccessToken = null;
+      lastServerTotals = null;
+    }
     selectedPayment = type;
     document.getElementById('payOptMpesa')?.classList.toggle('selected', type === 'mpesa');
     document.getElementById('payOptCard')?.classList.toggle('selected', type === 'card');
@@ -2097,9 +2216,10 @@
      API — M-PESA REAL STK PUSH
      ===================================================== */
 
-  let currentOrderRef  = null;   // set after /api/shop/orders succeeds
-  let stkPollTimer     = null;   // setInterval handle for polling
-  let stkPollAttempts  = 0;
+  let currentOrderRef         = null;   // set after /api/shop/orders succeeds
+  let currentOrderAccessToken = null;   // cryptographic order access token from /api/shop/orders
+  let stkPollTimer            = null;   // setInterval handle for polling
+  let stkPollAttempts         = 0;
 
   /**
    * Step 2 M-Pesa handler.
@@ -2152,7 +2272,7 @@
       setStatus('<i class="fa-solid fa-spinner fa-spin"></i> Requesting payment prompt…');
       const stkRes = await apiFetch('/api/shop/mpesa/stk-push', {
         method: 'POST',
-        body: JSON.stringify({ order_ref: currentOrderRef, phone })
+        body: JSON.stringify({ order_ref: currentOrderRef, access_token: currentOrderAccessToken, phone })
       });
 
       toast(stkRes.message || 'Check your phone — enter your M-Pesa PIN!', 'info');
@@ -2169,13 +2289,20 @@
       stkPollTimer = setInterval(async () => {
         stkPollAttempts++;
         try {
-          const pollRes = await apiFetch(`/api/shop/orders/${currentOrderRef}`);
+          const tokQ = currentOrderAccessToken ? `?token=${encodeURIComponent(currentOrderAccessToken)}` : '';
+          const pollRes = await apiFetch(`/api/shop/orders/${currentOrderRef}${tokQ}`);
           const { payment_status } = pollRes.order;
+          const integrity = pollRes.integrity || pollRes.order?.integrity;
 
           if (payment_status === 'paid') {
             clearInterval(stkPollTimer);
             lastConfirmedReceipt = pollRes.order.mpesa_receipt;
-            toast('Payment confirmed via M-Pesa ✓', 'success');
+            lastOrderPaymentState = 'paid';
+            if (integrity && integrity.valid === false) {
+              toast('Warning: order integrity signature could not be verified. Contact concierge.', 'error');
+            } else {
+              toast('Payment confirmed via M-Pesa ✓', 'success');
+            }
             setStatus(
               '<i class="fa-solid fa-circle-check" style="color:#10b981;"></i>&nbsp; Payment confirmed!',
               '#10b981'
@@ -2192,11 +2319,12 @@
             try {
               const qRes = await apiFetch('/api/shop/mpesa/query', {
                 method: 'POST',
-                body: JSON.stringify({ order_ref: currentOrderRef })
+                body: JSON.stringify({ order_ref: currentOrderRef, access_token: currentOrderAccessToken })
               });
               if (qRes.paid) {
                 clearInterval(stkPollTimer);
                 lastConfirmedReceipt = qRes.receipt || (qRes.order && qRes.order.mpesa_receipt);
+                lastOrderPaymentState = 'paid';
                 toast('Payment confirmed via M-Pesa ✓', 'success');
                 setStatus(
                   '<i class="fa-solid fa-circle-check" style="color:#10b981;"></i>&nbsp; Payment confirmed!',
@@ -2219,7 +2347,8 @@
               '<i class="fa-solid fa-circle-xmark" style="color:#f87171;"></i>&nbsp; Payment failed or cancelled.',
               '#f87171'
             );
-            currentOrderRef = null; // allow full retry
+            currentOrderRef = null;
+            currentOrderAccessToken = null;
             btn.disabled = false;
             btn.innerHTML = '<i class="fa-solid fa-mobile-screen-button"></i> Send STK Push';
             if (note) note.textContent = 'Ensure your phone is on and you have enough M-Pesa balance, then try again.';
@@ -2286,11 +2415,12 @@
 
       const res = await apiFetch('/api/shop/mpesa/manual-verify', {
         method: 'POST',
-        body: JSON.stringify({ order_ref: currentOrderRef, mpesa_code: rawCode })
+        body: JSON.stringify({ order_ref: currentOrderRef, access_token: currentOrderAccessToken, mpesa_code: rawCode })
       });
 
       lastConfirmedReceipt = res.receipt || rawCode;
-      toast(res.message || 'M-Pesa payment verified! ✓', 'success');
+      lastOrderPaymentState = res.paid ? 'paid' : 'pending_review';
+      toast(res.message || 'M-Pesa code submitted for verification!', res.paid ? 'success' : 'info');
       setTimeout(() => {
         coCurrentStep = 3;
         renderCoStep();
@@ -2328,6 +2458,7 @@
         city:    document.getElementById('coCity').value.trim(),
         address: document.getElementById('coAddress').value.trim(),
         items,
+        delivery_zone: document.getElementById('deliveryZone')?.value || 'free',
         subtotal: sub,
         delivery: fee,
         total:    sub + fee,
@@ -2338,6 +2469,15 @@
         method: 'POST',
         body: JSON.stringify(body)
       });
+      currentOrderAccessToken = res.access_token || null;
+      lastServerTotals = {
+        subtotal: res.subtotal ?? sub,
+        delivery: res.delivery ?? fee,
+        total: res.total ?? (sub + fee)
+      };
+      if (res.price_adjusted) {
+        toast(`Catalogue pricing updated on server to ${formatKES(lastServerTotals.total)}.`, 'info');
+      }
       return res.ref;
     } catch (err) {
       toast(err.message || 'Could not create order. Check your details.', 'error');
@@ -2393,6 +2533,7 @@
   renderProducts();
   renderCartBadge();
   syncProductsFromBackend();
+  syncShopConfig();
   document.getElementById('footerYear').textContent = `© ${new Date().getFullYear()} Logic Tech. All rights reserved.`;
   </script>
 </body>

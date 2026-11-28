@@ -735,7 +735,8 @@
                 </svg>
                 <div class="pdf-qr-text">
                   SECURE DIGITAL SEAL<br />
-                  <span id="secAuthId">LT-AUTH-87291-KE</span>
+                  <span id="secAuthId">LT-AUTH-87291-KE</span><br />
+                  <span id="secIntegrityBadge" style="color:#059669;">HMAC VERIFIED</span>
                 </div>
               </div>
             </div>
@@ -754,7 +755,7 @@
                 <text font-size="8" fill="#9A7730" font-weight="800" letter-spacing="1.8" font-family="'Plus Jakarta Sans', sans-serif">
                   <textPath href="#stampArcBtm" startOffset="50%" text-anchor="middle">★ VERIFIED RECEIPT ★</textPath>
                 </text>
-                <text x="80" y="74" text-anchor="middle" font-size="12" font-weight="900" fill="#059669" font-family="'Plus Jakarta Sans', sans-serif">CONFIRMED</text>
+                <text id="stampCenterText" x="80" y="74" text-anchor="middle" font-size="12" font-weight="900" fill="#059669" font-family="'Plus Jakarta Sans', sans-serif">CONFIRMED</text>
                 <text x="80" y="89" text-anchor="middle" font-size="8" font-weight="700" fill="#9A7730" font-family="'Plus Jakarta Sans', sans-serif">NAIROBI, KE</text>
               </svg>
 
@@ -840,26 +841,34 @@
       }
     }
 
-    // Initialize Dynamic Data from sessionStorage or query param
+    // Initialize Dynamic Data from API (preferred) or sessionStorage fallback
     (function initReceipt() {
       const params = new URLSearchParams(window.location.search);
       const ref = params.get('ref');
+      const token = params.get('token') || params.get('access_token');
 
       const payloadStr = sessionStorage.getItem('logictech_receipt_data');
-      let order = null;
+      let cachedOrder = null;
       if (payloadStr) {
-        try { order = JSON.parse(payloadStr); } catch(e){}
+        try { cachedOrder = JSON.parse(payloadStr); } catch(e){}
       }
 
-      if (order) {
-        renderOrderData(order);
-      } else if (ref) {
-        fetch('/api/shop/orders/' + encodeURIComponent(ref))
+      if (ref) {
+        if (cachedOrder && cachedOrder.ref === ref) {
+          renderOrderData(cachedOrder);
+        }
+        const tokQuery = token ? '?token=' + encodeURIComponent(token) : '';
+        fetch('/api/shop/orders/' + encodeURIComponent(ref) + tokQuery, { credentials: 'include' })
           .then(r => r.json())
           .then(d => {
-            if (d.order) renderOrderData(d.order);
+            if (d.order) {
+              if (d.integrity && !d.order.integrity) d.order.integrity = d.integrity;
+              renderOrderData(d.order);
+            }
           })
           .catch(() => {});
+      } else if (cachedOrder) {
+        renderOrderData(cachedOrder);
       }
 
       // Responsive zoom fit for smaller screens
@@ -897,13 +906,57 @@
       }
       document.getElementById('payMethod').innerHTML = methodHtml;
 
-      document.getElementById('payCode').textContent = o.mpesa_receipt || (method === 'cash' ? 'CASH-ON-DELIVERY' : 'PENDING');
-      document.getElementById('orderStatus').textContent = o.status || 'Confirmed';
-
+      const payCodeEl = document.getElementById('payCode');
       if (o.payment_status === 'paid') {
-        document.getElementById('payStatus').innerHTML = '<i class="fa-solid fa-circle-check"></i> PAID &amp; CONFIRMED';
+        payCodeEl.textContent = o.mpesa_receipt || (method === 'cash' ? `CASH-${refStr}` : 'VERIFIED');
+        payCodeEl.style.color = '#059669';
+      } else if (o.manual_verification_status === 'pending_review' && o.submitted_receipt) {
+        payCodeEl.textContent = `Submitted: ${o.submitted_receipt} (Awaiting Review)`;
+        payCodeEl.style.color = '#B45309';
+      } else if (method === 'cash') {
+        payCodeEl.textContent = `CASH DUE: KES ${Number(o.total || 0).toLocaleString()}`;
+        payCodeEl.style.color = '#9A7730';
       } else {
-        document.getElementById('payStatus').innerHTML = '<i class="fa-solid fa-clock"></i> ' + (method === 'cash' ? 'PAY CASH ON ARRIVAL' : (o.payment_status || 'PENDING').toUpperCase());
+        payCodeEl.textContent = (o.payment_status || 'PENDING').toUpperCase();
+        payCodeEl.style.color = '#64748B';
+      }
+
+      document.getElementById('orderStatus').textContent = o.status || 'Processing';
+
+      const statusBadgeEl = document.getElementById('payStatus');
+      const stampEl = document.getElementById('stampCenterText');
+      if (o.payment_status === 'paid') {
+        statusBadgeEl.style.background = 'rgba(16, 185, 129, 0.12)';
+        statusBadgeEl.style.color = '#059669';
+        statusBadgeEl.innerHTML = '<i class="fa-solid fa-circle-check"></i> PAID &amp; CONFIRMED';
+        if (stampEl) {
+          stampEl.textContent = 'CONFIRMED';
+          stampEl.setAttribute('fill', '#059669');
+        }
+      } else if (o.manual_verification_status === 'pending_review') {
+        statusBadgeEl.style.background = 'rgba(245, 158, 11, 0.15)';
+        statusBadgeEl.style.color = '#B45309';
+        statusBadgeEl.innerHTML = '<i class="fa-solid fa-hourglass-half"></i> VERIFYING M-PESA';
+        if (stampEl) {
+          stampEl.textContent = 'PENDING';
+          stampEl.setAttribute('fill', '#B45309');
+        }
+      } else if (method === 'cash') {
+        statusBadgeEl.style.background = 'rgba(201, 164, 92, 0.18)';
+        statusBadgeEl.style.color = '#9A7730';
+        statusBadgeEl.innerHTML = `<i class="fa-solid fa-hand-holding-dollar"></i> PAY ON DELIVERY — KES ${Number(o.total || 0).toLocaleString()}`;
+        if (stampEl) {
+          stampEl.textContent = 'COD DUE';
+          stampEl.setAttribute('fill', '#9A7730');
+        }
+      } else {
+        statusBadgeEl.style.background = 'rgba(100, 116, 139, 0.15)';
+        statusBadgeEl.style.color = '#475569';
+        statusBadgeEl.innerHTML = '<i class="fa-solid fa-clock"></i> ' + escapeHtml((o.payment_status || 'PENDING').toUpperCase());
+        if (stampEl) {
+          stampEl.textContent = 'UNPAID';
+          stampEl.setAttribute('fill', '#DC2626');
+        }
       }
 
       let items = [];
@@ -928,8 +981,22 @@
 
       document.getElementById('subtotalVal').textContent = 'KES ' + Number(o.subtotal || o.total || 0).toLocaleString();
       document.getElementById('deliveryVal').textContent = o.delivery === 0 ? 'FREE' : 'KES ' + Number(o.delivery || 0).toLocaleString();
-      document.getElementById('totalVal').textContent = 'KES ' + Number(o.total || 0).toLocaleString();
+      document.getElementById('totalVal').textContent = 'KES ' + Number(o.paid_amount ?? o.total ?? 0).toLocaleString();
       document.getElementById('secAuthId').textContent = 'LT-AUTH-' + String(o.id || o.ref).toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+      const intBadge = document.getElementById('secIntegrityBadge');
+      if (intBadge) {
+        if (o.integrity && o.integrity.valid === true) {
+          intBadge.style.color = '#059669';
+          intBadge.textContent = o.payment_status === 'paid' ? 'HMAC SEAL VERIFIED' : 'PROVISIONAL • HMAC SIGNED';
+        } else if (o.integrity && o.integrity.valid === false && o.payment_status === 'paid') {
+          intBadge.style.color = '#DC2626';
+          intBadge.textContent = 'INTEGRITY UNVERIFIED — DO NOT HONOR';
+        } else {
+          intBadge.style.color = '#B45309';
+          intBadge.textContent = 'PROVISIONAL / AWAITING SETTLEMENT';
+        }
+      }
     }
 
     function escapeHtml(s) {

@@ -2193,6 +2193,48 @@
             </div>
           </div>
 
+          <!-- Financial Integrity Monitor Card -->
+          <div class="dash-card" style="margin-bottom:1.5rem;" id="payIntegrityCard">
+            <div class="dash-card-header">
+              <div>
+                <h3 style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                  <i class="fa-solid fa-shield-halved" style="color:var(--gold);"></i>
+                  <span>Financial Integrity Monitor</span>
+                  <span id="payIntegrityBadge" class="badge-pill badge-pending" style="font-size:0.7rem;">CHECKING...</span>
+                </h3>
+                <div class="dash-card-header-subtitle">Cryptographic HMAC receipt seals, duplicate code guard, and real-time audit anomalies</div>
+              </div>
+              <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
+                <button class="btn btn-sm btn-outline" onclick="runPaymentIntegrityCheck()" title="Run live financial integrity scan">
+                  <i class="fa-solid fa-magnifying-glass-chart"></i> <span>Run Audit</span>
+                </button>
+                <button class="btn btn-sm btn-outline" onclick="togglePaymentLedgerPanel()" id="btnToggleLedger">
+                  <i class="fa-solid fa-book-journal-whills"></i> <span>Audit Ledger</span>
+                </button>
+              </div>
+            </div>
+            <div id="payIntegritySummaryRow" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:0.75rem; padding:1rem 1.25rem; border-bottom:1px solid var(--dash-border);">
+              <div>
+                <div style="font-size:0.7rem; color:var(--text-muted); text-transform:uppercase; font-weight:700;">Verified Revenue</div>
+                <div id="intVerifiedRev" style="font-size:1.05rem; font-weight:800; color:#10b981;">KES 0</div>
+              </div>
+              <div>
+                <div style="font-size:0.7rem; color:var(--text-muted); text-transform:uppercase; font-weight:700;">Pending Reviews</div>
+                <div id="intPendingReviews" style="font-size:1.05rem; font-weight:800; color:#f59e0b;">0</div>
+              </div>
+              <div>
+                <div style="font-size:0.7rem; color:var(--text-muted); text-transform:uppercase; font-weight:700;">Critical Issues</div>
+                <div id="intCriticalCount" style="font-size:1.05rem; font-weight:800; color:#f87171;">0</div>
+              </div>
+              <div>
+                <div style="font-size:0.7rem; color:var(--text-muted); text-transform:uppercase; font-weight:700;">Security Alerts</div>
+                <div id="intAlertCount" style="font-size:1.05rem; font-weight:800; color:#cbd5e1;">0</div>
+              </div>
+            </div>
+            <div id="payIntegrityIssuesWrap" style="padding:0.9rem 1.25rem; display:none;"></div>
+            <div id="payLedgerWrap" style="display:none; padding:1rem 1.25rem; border-top:1px solid var(--dash-border); overflow-x:auto;"></div>
+          </div>
+
           <!-- Main Card: Payments Explorer -->
           <div class="dash-card">
             <div class="dash-card-header">
@@ -2221,13 +2263,14 @@
                   <option value="all">All Payment Statuses</option>
                   <option value="paid">Paid &amp; Verified</option>
                   <option value="pending">Pending</option>
-                  <option value="processing">Processing</option>
-                  <option value="failed">Failed / Cancelled</option>
+                  <option value="processing">Processing / Review</option>
+                  <option value="failed">Failed / Rejected</option>
                 </select>
                 <select id="payMethodFilter" class="dash-select" onchange="filterPayments()">
                   <option value="all">All Payment Methods</option>
                   <option value="mpesa">M-Pesa</option>
                   <option value="card">Card / Flutterwave</option>
+                  <option value="cash">Cash on Delivery</option>
                 </select>
               </div>
             </div>
@@ -5088,7 +5131,7 @@ https://logictech.co.ke`;
         // Compute metrics
         const total = state.shopOrders.length;
         const revenue = state.shopOrders.reduce((sum, o) => {
-          return sum + (o.payment_status === 'paid' ? Number(o.total || 0) : 0);
+          return sum + (o.payment_status === 'paid' ? Number(o.paid_amount ?? o.total ?? 0) : 0);
         }, 0);
         const pending = state.shopOrders.filter(o => o.status === 'Processing').length;
         const completed = state.shopOrders.filter(o => o.status === 'Shipped' || o.status === 'Delivered').length;
@@ -5209,8 +5252,10 @@ https://logictech.co.ke`;
                 <span class="badge ${payBadgeClass}" style="display:inline-flex; align-items:center; gap:0.3rem;">
                   <i class="fa-solid ${payIcon}"></i> ${order.payment_status.toUpperCase()}
                 </span>
+                ${order.manual_verification_status === 'pending_review' ? `<div style="font-size:0.68rem; color:#f59e0b; font-weight:700; margin-top:0.2rem;">REVIEW: ${escapeHtml(order.submitted_receipt || '')}</div>` : ''}
+                ${order.payment_status === 'paid' && order.integrity ? `<div style="font-size:0.68rem; color:${order.integrity.valid ? '#10b981' : '#f87171'}; font-weight:700; margin-top:0.15rem;"><i class="fa-solid ${order.integrity.valid ? 'fa-shield-check' : 'fa-triangle-exclamation'}"></i> ${order.integrity.valid ? 'HMAC Verified' : 'Integrity Mismatch'}</div>` : ''}
                 <div style="font-size:0.7rem; color:var(--text-muted); margin-top:0.2rem; font-family:monospace;">
-                  ${order.mpesa_receipt ? escapeHtml(order.mpesa_receipt) : (order.payment_method || 'mpesa').toUpperCase()}
+                  ${order.mpesa_receipt ? escapeHtml(order.mpesa_receipt) : (order.submitted_receipt ? 'Sub: ' + escapeHtml(order.submitted_receipt) : (order.payment_method || 'mpesa').toUpperCase())}
                 </div>
               </td>
               <td onclick="event.stopPropagation();">
@@ -5225,7 +5270,7 @@ https://logictech.co.ke`;
               <td style="text-align:right;" onclick="event.stopPropagation();">
                 <div style="display:inline-flex; gap:0.4rem;">
                   ${order.payment_status !== 'paid' ? `
-                    <button class="action-btn" style="color:#10b981;" title="Confirm Payment" onclick="adminConfirmOrderPayment(${order.id}, '${escapeHtml(order.ref)}')">
+                    <button class="action-btn" style="color:#10b981;" title="Verify & Confirm Payment" onclick="adminConfirmOrderPayment(${order.id}, '${escapeHtml(order.ref)}')">
                       <i class="fa-solid fa-circle-check"></i>
                     </button>
                   ` : `
@@ -5236,7 +5281,7 @@ https://logictech.co.ke`;
                   <button class="action-btn" title="View Order" onclick="openShopOrderModal(${order.id})">
                     <i class="fa-solid fa-eye"></i>
                   </button>
-                  <button class="action-btn text-rose" title="Delete Order" onclick="deleteShopOrder(${order.id})">
+                  <button class="action-btn text-rose" title="Delete Order" onclick="deleteShopOrder(${order.id}, '${escapeHtml(order.ref)}')">
                     <i class="fa-solid fa-trash"></i>
                   </button>
                 </div>
@@ -5316,7 +5361,7 @@ https://logictech.co.ke`;
                     <button class="action-btn" title="Resend Receipt Email" onclick="adminResendOrderReceipt(${order.id})"><i class="fa-solid fa-paper-plane"></i></button>
                   `}
                   <button class="action-btn" title="View Order" onclick="openShopOrderModal(${order.id})"><i class="fa-solid fa-eye"></i></button>
-                  <button class="action-btn text-rose" title="Delete Order" onclick="deleteShopOrder(${order.id})"><i class="fa-solid fa-trash"></i></button>
+                  <button class="action-btn text-rose" title="Delete Order" onclick="deleteShopOrder(${order.id}, '${escapeHtml(order.ref)}')"><i class="fa-solid fa-trash"></i></button>
                 </div>
               </div>
             </div>
@@ -5362,9 +5407,18 @@ https://logictech.co.ke`;
       document.getElementById('shopModalAddress').textContent = order.address;
       document.getElementById('shopModalDeliveryFee').textContent = `Delivery: ${order.delivery === 0 ? 'FREE' : 'KES ' + Number(order.delivery).toLocaleString()}`;
       const pMethod = (order.payment_method || 'mpesa').toUpperCase();
+      const pChannel = order.payment_channel ? ` via ${order.payment_channel}` : '';
       const pReceiver = (order.payment_method === 'cash') ? 'Cash on Delivery upon arrival' : 'Receiving: 0702588886';
-      document.getElementById('shopModalPaymentInfo').textContent = `${pMethod} (${order.payment_status.toUpperCase()}) — ${pReceiver}`;
-      document.getElementById('shopModalReceipt').textContent = order.mpesa_receipt ? `M-Pesa Receipt: ${order.mpesa_receipt}` : 'Receipt: Pending verification';
+      document.getElementById('shopModalPaymentInfo').textContent = `${pMethod}${pChannel} (${order.payment_status.toUpperCase()}) — ${pReceiver}`;
+      const hmacNote = order.payment_status === 'paid' && order.integrity
+        ? (order.integrity.valid ? ' • ✓ HMAC Seal Valid' : ` • ⚠ ${order.integrity.reason || 'HMAC Mismatch'}`)
+        : '';
+      const receiptSummary = order.mpesa_receipt
+        ? `Verified Receipt: ${order.mpesa_receipt} (Paid KES ${Number(order.paid_amount ?? order.total).toLocaleString()})${hmacNote}`
+        : (order.submitted_receipt
+            ? `Submitted Code (${order.manual_verification_status || 'pending_review'}): ${order.submitted_receipt}`
+            : 'Receipt: Pending verification');
+      document.getElementById('shopModalReceipt').textContent = receiptSummary;
       document.getElementById('shopModalTotal').textContent = `KES ${Number(order.total).toLocaleString()}`;
       document.getElementById('shopModalStatusSelect').value = order.status;
 
@@ -5375,6 +5429,11 @@ https://logictech.co.ke`;
             <button type="button" class="btn btn-sm btn-primary" onclick="adminConfirmOrderPayment(${order.id}, '${escapeHtml(order.ref)}')">
               <i class="fa-solid fa-circle-check"></i> Verify &amp; Confirm Payment
             </button>
+            ${order.manual_verification_status === 'pending_review' ? `
+              <button type="button" class="btn btn-sm btn-outline text-rose" onclick="adminRejectOrderPayment(${order.id}, '${escapeHtml(order.ref)}')">
+                <i class="fa-solid fa-ban"></i> Reject Code
+              </button>
+            ` : ''}
           `;
         } else {
           payActions.innerHTML = `
@@ -5433,10 +5492,11 @@ https://logictech.co.ke`;
     }
 
     function deleteShopOrder(id, ref) {
+      const orderRef = ref || (state.shopOrders.find(o => o.id === id)?.ref) || `#${id}`;
       requestDeleteConfirm({
         title: 'Delete Shop Order',
-        desc: `Are you sure you want to delete order ${ref}? This will remove all associated payment and delivery records.`,
-        targetName: `Order ${ref}`,
+        desc: `Are you sure you want to delete order ${orderRef}? This will remove all associated payment and delivery records.`,
+        targetName: `Order ${orderRef}`,
         onConfirm: async () => {
           try {
             const res = await apiFetch(`/api/shop/admin/orders/${id}`, { method: 'DELETE' });
@@ -5496,27 +5556,60 @@ https://logictech.co.ke`;
     async function adminConfirmOrderPayment(id, ref) {
       const orderObj = state.shopOrders.find(o => o.id === id);
       const isCash = orderObj && orderObj.payment_method === 'cash';
-      const defaultCode = isCash ? 'CASH-COLLECTED' : `QK${Math.floor(10000000 + Math.random() * 90000000)}`;
+      const defaultCode = isCash
+        ? `CASH-${ref}`
+        : (orderObj?.submitted_receipt || `ADM-${Date.now().toString(36).toUpperCase()}`);
       const promptMsg = isCash
-        ? `Confirm cash payment collected for order ${ref} (enter receipt note):`
-        : `Enter M-Pesa transaction code or payment note for order ${ref}:`;
+        ? `Confirm cash payment collected (KES ${Number(orderObj?.total || 0).toLocaleString()}) for order ${ref}:`
+        : (orderObj?.submitted_receipt
+            ? `Verify customer-submitted M-Pesa code on statement (0702588886) for ${ref}:`
+            : `Enter verified M-Pesa transaction code for order ${ref}:`);
       const receipt = prompt(promptMsg, defaultCode);
       if (!receipt) return;
       try {
         const res = await apiFetch(`/api/shop/admin/orders/${id}/confirm-payment`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ receipt })
+          body: JSON.stringify({ receipt: receipt.trim() })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Failed to confirm payment');
         showToast(data.message || 'Payment confirmed & inventory updated!', 'success');
         await loadShopOrders();
+        if (document.getElementById('tab-payments') && !document.getElementById('tab-payments').classList.contains('hidden')) {
+          filterPayments();
+          runPaymentIntegrityCheck(true);
+        }
         if (state.currentShopOrder && state.currentShopOrder.id === id) {
           openShopOrderModal(id);
         }
       } catch (err) {
         showToast(err.message || 'Error confirming payment', 'error');
+      }
+    }
+
+    async function adminRejectOrderPayment(id, ref) {
+      const reason = prompt(`Reject submitted M-Pesa receipt for order ${ref}? Enter reason for audit trail:`, 'Transaction code not found on M-Pesa statement (0702588886)');
+      if (!reason) return;
+      try {
+        const res = await apiFetch(`/api/shop/admin/orders/${id}/reject-payment`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: reason.trim() })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to reject payment');
+        showToast(data.message || 'Submitted payment code rejected & logged.', 'info');
+        await loadShopOrders();
+        if (document.getElementById('tab-payments') && !document.getElementById('tab-payments').classList.contains('hidden')) {
+          filterPayments();
+          runPaymentIntegrityCheck(true);
+        }
+        if (state.currentShopOrder && state.currentShopOrder.id === id) {
+          openShopOrderModal(id);
+        }
+      } catch (err) {
+        showToast(err.message || 'Error rejecting payment', 'error');
       }
     }
 
@@ -6318,8 +6411,8 @@ https://logictech.co.ke`;
 
         let totalRevenue = 0;
         gwState.orders.forEach(o => {
-          if (['Paid', 'Completed', 'Processing', 'Delivered'].includes(o.status)) {
-            totalRevenue += Number(o.total_amount || 0);
+          if (o.payment_status === 'paid') {
+            totalRevenue += Number(o.paid_amount ?? o.total ?? 0);
           }
         });
 
@@ -6332,7 +6425,7 @@ https://logictech.co.ke`;
             list.innerHTML = '<div style="text-align:center; padding:1.5rem; color:#94a3b8; font-size:0.8rem;">No recent store activity recorded yet.</div>';
           } else {
             list.innerHTML = gwState.orders.slice(0, 5).map(o => {
-              const isPaid = ['Paid', 'Completed'].includes(o.status);
+              const isPaid = o.payment_status === 'paid';
               const icon = isPaid ? 'fa-arrow-down-left' : 'fa-clock';
               const iconBg = isPaid ? 'rgba(16,185,129,0.15)' : 'rgba(201,164,92,0.15)';
               const iconCol = isPaid ? '#10b981' : '#C9A45C';
@@ -6344,13 +6437,13 @@ https://logictech.co.ke`;
                       <i class="fa-solid ${icon}"></i>
                     </div>
                     <div>
-                      <div style="font-weight:700; font-size:0.8rem; color:#fff;">${escapeHtml(o.order_number || o.id)}</div>
+                      <div style="font-weight:700; font-size:0.8rem; color:#fff;">${escapeHtml(o.ref || ('#' + o.id))}</div>
                       <div style="font-size:0.7rem; color:#94a3b8;">${escapeHtml(o.customer_name || 'Direct Customer')} &bull; ${dateStr}</div>
                     </div>
                   </div>
                   <div style="text-align:right;">
-                    <div style="font-weight:800; font-size:0.85rem; color:#fff;">KES ${Number(o.total_amount || 0).toLocaleString()}</div>
-                    <span style="font-size:0.68rem; font-weight:700; color:${isPaid ? '#10b981' : '#f59e0b'};">${escapeHtml(o.status)}</span>
+                    <div style="font-weight:800; font-size:0.85rem; color:#fff;">KES ${Number(o.paid_amount ?? o.total ?? 0).toLocaleString()}</div>
+                    <span style="font-size:0.68rem; font-weight:700; color:${isPaid ? '#10b981' : '#f59e0b'};">${escapeHtml((o.payment_status || 'pending').toUpperCase())}</span>
                   </div>
                 </div>
               `;
@@ -6368,14 +6461,15 @@ https://logictech.co.ke`;
         return;
       }
       const rows = [
-        ['Order Number', 'Customer Name', 'Phone', 'Date', 'Amount (KES)', 'Payment Method', 'Status'],
+        ['Order Number', 'Customer Name', 'Phone', 'Date', 'Amount (KES)', 'Payment Method', 'Payment Status', 'Fulfilment Status'],
         ...gwState.orders.map(o => [
-          `"${o.order_number || o.id}"`,
+          `"${o.ref || o.id}"`,
           `"${(o.customer_name || '').replace(/"/g, '""')}"`,
           `"${(o.customer_phone || '').replace(/"/g, '""')}"`,
           `"${o.created_at || ''}"`,
-          o.total_amount || 0,
-          `"${o.payment_method || 'M-Pesa'}"`,
+          o.paid_amount ?? o.total ?? 0,
+          `"${o.payment_method || 'mpesa'}"`,
+          `"${o.payment_status || ''}"`,
           `"${o.status || ''}"`
         ])
       ];
@@ -6407,11 +6501,14 @@ https://logictech.co.ke`;
     window.renderGlassDeckData = renderGlassDeckData;
     window.exportGlassCsv = exportGlassCsv;
     window.adminConfirmOrderPayment = adminConfirmOrderPayment;
+    window.adminRejectOrderPayment = adminRejectOrderPayment;
     window.adminResendOrderReceipt = adminResendOrderReceipt;
+    window.runPaymentIntegrityCheck = runPaymentIntegrityCheck;
+    window.togglePaymentLedgerPanel = togglePaymentLedgerPanel;
 
     window.addEventListener('hashchange', () => {
       const h = window.location.hash.replace('#', '');
-      if (h && ['overview', 'inquiries', 'projects', 'faqs', 'users', 'shop', 'account'].includes(h)) {
+      if (h && ['overview', 'inquiries', 'projects', 'faqs', 'users', 'shop', 'payments', 'account'].includes(h)) {
         switchTab(h);
       }
     });
@@ -6427,21 +6524,146 @@ https://logictech.co.ke`;
       if (!state.shopOrders || !state.shopOrders.length) {
         await loadShopOrders();
       } else {
-        // Background refresh
         loadShopOrders();
       }
       updatePaymentsMetrics();
       filterPayments();
+      runPaymentIntegrityCheck(true);
+    }
+
+    async function runPaymentIntegrityCheck(silent = false) {
+      const badgeEl = document.getElementById('payIntegrityBadge');
+      const issuesWrap = document.getElementById('payIntegrityIssuesWrap');
+      try {
+        const res = await apiFetch('/api/shop/admin/integrity-audit');
+        const data = await res.json();
+        if (!res.ok || !data.summary) throw new Error(data.error || 'Audit request failed');
+
+        const s = data.summary;
+        const revEl = document.getElementById('intVerifiedRev');
+        const pendEl = document.getElementById('intPendingReviews');
+        const critEl = document.getElementById('intCriticalCount');
+        const alertEl = document.getElementById('intAlertCount');
+
+        if (revEl) revEl.textContent = 'KES ' + Number(s.verifiedRevenueKes || 0).toLocaleString();
+        if (pendEl) pendEl.textContent = s.pendingReviewCount || 0;
+        if (critEl) critEl.textContent = s.criticalCount || 0;
+        if (alertEl) alertEl.textContent = s.alertCount || 0;
+
+        if (badgeEl) {
+          if (s.status === 'healthy') {
+            badgeEl.className = 'badge-pill badge-completed';
+            badgeEl.innerHTML = '<i class="fa-solid fa-circle-check"></i> HEALTHY';
+          } else if (s.status === 'critical') {
+            badgeEl.className = 'badge-pill badge-urgent';
+            badgeEl.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> CRITICAL (${s.criticalCount})`;
+          } else {
+            badgeEl.className = 'badge-pill badge-pending';
+            badgeEl.innerHTML = `<i class="fa-solid fa-exclamation-circle"></i> ATTENTION (${(s.warningCount || 0) + (s.alertCount || 0)})`;
+          }
+        }
+
+        if (issuesWrap) {
+          const issues = data.issues || [];
+          const alerts = data.recentAlerts || [];
+          if (!issues.length && !alerts.length) {
+            issuesWrap.style.display = 'block';
+            issuesWrap.innerHTML = '<div style="font-size:0.8rem; color:#10b981;"><i class="fa-solid fa-shield-check"></i> All order calculations, HMAC receipt seals, and unique transaction checks passed cleanly.</div>';
+          } else {
+            issuesWrap.style.display = 'block';
+            const issueHtml = issues.map(i => `
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; padding:0.5rem 0.75rem; border-radius:8px; margin-bottom:0.4rem; background:${i.severity === 'critical' ? 'rgba(239,68,68,0.1)' : 'rgba(245,158,11,0.1)'}; border:1px solid ${i.severity === 'critical' ? 'rgba(239,68,68,0.3)' : 'rgba(245,158,11,0.3)'}; font-size:0.78rem;">
+                <div>
+                  <strong style="color:${i.severity === 'critical' ? '#f87171' : '#fbbf24'};">[${escapeHtml(i.code)}]</strong>
+                  <span style="color:var(--text-primary); font-family:monospace; margin:0 0.35rem;">${escapeHtml(i.orderRef)}</span>
+                  <span style="color:var(--text-secondary);">${escapeHtml(i.detail)}</span>
+                </div>
+              </div>
+            `).join('');
+            const alertHtml = alerts.slice(0, 5).map(a => `
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; padding:0.45rem 0.75rem; border-radius:8px; margin-bottom:0.35rem; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); font-size:0.76rem;">
+                <div>
+                  <span style="color:#f87171; font-weight:700;">ALERT (${escapeHtml(a.event_type)})</span>
+                  <span style="color:var(--gold); font-family:monospace; margin:0 0.35rem;">${escapeHtml(a.order_ref)}</span>
+                  <span style="color:var(--text-secondary);">${escapeHtml(a.integrity_note || a.status)}</span>
+                </div>
+                <span style="color:var(--text-muted); font-size:0.7rem;">${escapeHtml(a.created_at || '')}</span>
+              </div>
+            `).join('');
+            issuesWrap.innerHTML = issueHtml + alertHtml;
+          }
+        }
+
+        if (!silent) {
+          showToast(`Integrity audit complete: ${s.status.toUpperCase()}`, s.status === 'critical' ? 'error' : 'success');
+        }
+      } catch (err) {
+        if (!silent) showToast(err.message || 'Could not run integrity audit', 'error');
+      }
+    }
+
+    async function togglePaymentLedgerPanel() {
+      const wrap = document.getElementById('payLedgerWrap');
+      if (!wrap) return;
+      if (wrap.style.display === 'block') {
+        wrap.style.display = 'none';
+        return;
+      }
+      wrap.style.display = 'block';
+      wrap.innerHTML = '<div style="padding:1rem; color:var(--text-muted); font-size:0.82rem;"><i class="fa-solid fa-spinner fa-spin"></i> Loading immutable audit ledger…</div>';
+      try {
+        const res = await apiFetch('/api/shop/admin/payment-ledger?limit=40');
+        const data = await res.json();
+        const entries = data.entries || [];
+        if (!entries.length) {
+          wrap.innerHTML = '<div style="padding:0.75rem; color:var(--text-muted); font-size:0.8rem;">No audit ledger events recorded yet.</div>';
+          return;
+        }
+        wrap.innerHTML = `
+          <div style="font-size:0.75rem; font-weight:700; text-transform:uppercase; color:var(--text-muted); margin-bottom:0.5rem;">Immutable Payment Audit Ledger (Latest 40 Events)</div>
+          <table style="width:100%; border-collapse:collapse; font-size:0.76rem;">
+            <thead>
+              <tr style="border-bottom:1px solid var(--dash-border); color:var(--text-muted); text-align:left;">
+                <th style="padding:0.45rem;">Time</th>
+                <th style="padding:0.45rem;">Order Ref</th>
+                <th style="padding:0.45rem;">Event / Channel</th>
+                <th style="padding:0.45rem;">Ext Ref</th>
+                <th style="padding:0.45rem;">Amount</th>
+                <th style="padding:0.45rem;">Status / Note</th>
+                <th style="padding:0.45rem;">Actor</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${entries.map(e => `
+                <tr style="border-bottom:1px solid rgba(255,255,255,0.04);">
+                  <td style="padding:0.45rem; color:var(--text-muted); white-space:nowrap;">${escapeHtml(e.created_at || '')}</td>
+                  <td style="padding:0.45rem; font-family:monospace; color:var(--gold);">${escapeHtml(e.order_ref)}</td>
+                  <td style="padding:0.45rem;">${escapeHtml(e.event_type)} <span style="color:var(--text-muted);">(${escapeHtml(e.channel || '-')})</span></td>
+                  <td style="padding:0.45rem; font-family:monospace;">${escapeHtml(e.external_ref || '—')}</td>
+                  <td style="padding:0.45rem;">KES ${Number(e.received_amount ?? e.expected_amount ?? 0).toLocaleString()}</td>
+                  <td style="padding:0.45rem;">
+                    <span style="color:${e.integrity_ok ? '#10b981' : '#f87171'}; font-weight:700;">${escapeHtml(e.status)}</span>
+                    ${e.integrity_note ? `<div style="font-size:0.7rem; color:var(--text-muted);">${escapeHtml(e.integrity_note)}</div>` : ''}
+                  </td>
+                  <td style="padding:0.45rem; color:var(--text-secondary);">${escapeHtml(e.actor || 'system')}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      } catch (err) {
+        wrap.innerHTML = `<div style="padding:0.75rem; color:#f87171; font-size:0.8rem;">${escapeHtml(err.message || 'Failed to load audit ledger')}</div>`;
+      }
     }
 
     function updatePaymentsMetrics() {
       const orders = state.shopOrders || [];
-      const totalRev = orders.reduce((sum, o) => sum + (o.payment_status === 'paid' ? Number(o.total || 0) : 0), 0);
+      const totalRev = orders.reduce((sum, o) => sum + (o.payment_status === 'paid' ? Number(o.paid_amount ?? o.total ?? 0) : 0), 0);
       const pendingList = orders.filter(o => o.payment_status === 'pending' || o.payment_status === 'processing');
       const pendingCount = pendingList.length;
       const pendingAmt = pendingList.reduce((sum, o) => sum + Number(o.total || 0), 0);
       const mpesaCount = orders.filter(o => (o.payment_method || '').toLowerCase() === 'mpesa').length;
-      const cardCount = orders.filter(o => (o.payment_method || '').toLowerCase() === 'card').length;
+      const cardCount = orders.filter(o => ['card', 'cash'].includes((o.payment_method || '').toLowerCase())).length;
 
       const totalRevEl   = document.getElementById('payKpiTotalRevenue');
       const pendCountEl  = document.getElementById('payKpiPending');
@@ -6479,7 +6701,8 @@ https://logictech.co.ke`;
           (o.customer_name || '').toLowerCase().includes(q) ||
           (o.customer_phone || '').toLowerCase().includes(q) ||
           (o.customer_email || '').toLowerCase().includes(q) ||
-          (o.mpesa_receipt || '').toLowerCase().includes(q)
+          (o.mpesa_receipt || '').toLowerCase().includes(q) ||
+          (o.submitted_receipt || '').toLowerCase().includes(q)
         );
       }
 
@@ -6523,32 +6746,47 @@ https://logictech.co.ke`;
         let statusBadge = '';
         if (o.payment_status === 'paid') {
           statusBadge = `<span class="badge-pill badge-completed"><i class="fa-solid fa-circle-check"></i> Paid</span>`;
+        } else if (o.manual_verification_status === 'pending_review') {
+          statusBadge = `<span class="badge-pill badge-pending"><i class="fa-solid fa-user-check"></i> REVIEW CODE</span>`;
         } else if (o.payment_status === 'pending' || o.payment_status === 'processing') {
           statusBadge = `<span class="badge-pill badge-pending"><i class="fa-solid fa-clock"></i> ${(o.payment_status || 'Pending').toUpperCase()}</span>`;
         } else {
           statusBadge = `<span class="badge-pill badge-urgent"><i class="fa-solid fa-circle-xmark"></i> ${(o.payment_status || 'Failed').toUpperCase()}</span>`;
         }
 
+        const hmacBadge = o.payment_status === 'paid' && o.integrity
+          ? (o.integrity.valid
+              ? `<span class="badge-pill" style="background:rgba(16,185,129,0.1); color:#10b981; font-size:0.66rem;"><i class="fa-solid fa-shield-check"></i> HMAC</span>`
+              : `<span class="badge-pill badge-urgent" style="font-size:0.66rem;" title="${escapeHtml(o.integrity.reason || '')}"><i class="fa-solid fa-triangle-exclamation"></i> TAMPER</span>`)
+          : '';
+
+        const receiptCodeDisplay = o.mpesa_receipt || o.submitted_receipt;
         const receiptPill = o.mpesa_receipt
           ? `<div style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.25rem 0.6rem; background:rgba(16,185,129,0.1); border:1px solid rgba(16,185,129,0.3); border-radius:6px; font-family:monospace; font-weight:700; color:#10b981; font-size:0.85rem;">
                <i class="fa-solid fa-receipt"></i> ${escapeHtml(o.mpesa_receipt)}
                <button type="button" onclick="event.stopPropagation(); copyToClipboard('${escapeHtml(o.mpesa_receipt)}')" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:0.75rem; padding:0 0.15rem;" title="Copy receipt code"><i class="fa-solid fa-copy"></i></button>
              </div>`
-          : `<span style="font-size:0.78rem; color:var(--text-muted); font-style:italic;">No receipt recorded</span>`;
+          : (o.submitted_receipt
+              ? `<div style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.25rem 0.6rem; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); border-radius:6px; font-family:monospace; font-weight:700; color:#fbbf24; font-size:0.85rem;">
+                   <i class="fa-solid fa-hourglass-half"></i> Submitted: ${escapeHtml(o.submitted_receipt)}
+                 </div>`
+              : `<span style="font-size:0.78rem; color:var(--text-muted); font-style:italic;">No receipt recorded</span>`);
 
         const actionBtns = o.payment_status !== 'paid'
-          ? `<button type="button" class="btn btn-xs btn-primary" onclick="event.stopPropagation(); adminConfirmOrderPayment(${o.id}, '${escapeHtml(o.ref)}')"><i class="fa-solid fa-circle-check"></i> Verify Payment</button>`
-          : `<button type="button" class="btn btn-xs btn-outline" onclick="event.stopPropagation(); adminResendOrderReceipt(${o.id})"><i class="fa-solid fa-paper-plane"></i> Receipt</button>`;
+          ? `<button type="button" class="btn btn-xs btn-primary" onclick="event.stopPropagation(); adminConfirmOrderPayment(${o.id}, '${escapeHtml(o.ref)}')"><i class="fa-solid fa-circle-check"></i> ${o.manual_verification_status === 'pending_review' ? 'Approve Code' : 'Verify'}</button>
+             ${o.manual_verification_status === 'pending_review' ? `<button type="button" class="btn btn-xs btn-outline text-rose" onclick="event.stopPropagation(); adminRejectOrderPayment(${o.id}, '${escapeHtml(o.ref)}')"><i class="fa-solid fa-ban"></i></button>` : ''}`
+          : `<button type="button" class="btn btn-xs btn-outline" onclick="event.stopPropagation(); adminResendOrderReceipt(${o.id})"><i class="fa-solid fa-paper-plane"></i> Resend</button>`;
 
         return `
           <div class="admin-grid-card" onclick="openShopOrderModal(${o.id})" style="cursor:pointer;">
             <div class="admin-grid-card-header">
-              <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+              <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
                 ${methodBadge}
                 ${statusBadge}
+                ${hmacBadge}
               </div>
               <div style="text-align:right;">
-                <div style="font-size:1.15rem; font-weight:800; color:var(--gold);">KES ${Number(o.total || 0).toLocaleString()}</div>
+                <div style="font-size:1.15rem; font-weight:800; color:var(--gold);">KES ${Number(o.paid_amount ?? o.total ?? 0).toLocaleString()}</div>
                 <div style="font-size:0.72rem; color:var(--text-muted); font-family:monospace;">${escapeHtml(o.ref)}</div>
               </div>
             </div>
@@ -6582,7 +6820,7 @@ https://logictech.co.ke`;
         showToast('No payment records to export.', 'info');
         return;
       }
-      const headers = ['Order Ref', 'Date', 'Customer Name', 'Phone', 'Email', 'Payment Method', 'Amount (KES)', 'Payment Status', 'M-Pesa Receipt', 'Fulfilment Status'];
+      const headers = ['Order Ref', 'Date', 'Customer Name', 'Phone', 'Email', 'Payment Method', 'Expected Total (KES)', 'Verified Paid (KES)', 'Payment Status', 'Verified Receipt', 'Submitted Receipt', 'HMAC Valid', 'Fulfilment Status'];
       const rows = list.map(o => [
         `"${(o.ref || '').replace(/"/g, '""')}"`,
         `"${(o.created_at || '').replace(/"/g, '""')}"`,
@@ -6591,8 +6829,11 @@ https://logictech.co.ke`;
         `"${(o.customer_email || '').replace(/"/g, '""')}"`,
         `"${(o.payment_method || 'mpesa').toUpperCase()}"`,
         Number(o.total || 0),
+        o.paid_amount ?? '',
         `"${(o.payment_status || 'pending').toUpperCase()}"`,
         `"${(o.mpesa_receipt || '').replace(/"/g, '""')}"`,
+        `"${(o.submitted_receipt || '').replace(/"/g, '""')}"`,
+        o.integrity ? (o.integrity.valid ? 'YES' : 'NO') : '',
         `"${(o.status || 'Processing').replace(/"/g, '""')}"`
       ]);
       const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
@@ -6609,7 +6850,8 @@ https://logictech.co.ke`;
     function printReceiptForOrder(order) {
       if (!order) return;
       sessionStorage.setItem('logictech_receipt_data', JSON.stringify(order));
-      window.open('receipt.html?ref=' + encodeURIComponent(order.ref), '_blank');
+      const tokenParam = order.access_token ? '&token=' + encodeURIComponent(order.access_token) : '';
+      window.open('receipt.html?ref=' + encodeURIComponent(order.ref) + tokenParam, '_blank');
     }
 
     function printReceiptForOrderById(id) {

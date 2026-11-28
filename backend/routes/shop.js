@@ -1,44 +1,64 @@
 /**
- * Shop Routes — M-Pesa STK Push, Order Management
+ * Shop Routes — M-Pesa STK Push, Card, Cash on Delivery & Payment Integrity
  *
- * POST /api/shop/orders          — create a new shop order
- * POST /api/shop/mpesa/stk-push  — trigger Safaricom Daraja STK Push
- * POST /api/shop/mpesa/callback  — Safaricom payment callback (webhook)
- * GET  /api/shop/orders/:ref     — poll order/payment status
- * GET  /api/admin/shop/orders    — admin: list all orders (requireAdmin)
- * PUT  /api/admin/shop/orders/:id/status — admin: update order status
+ * Public / Checkout:
+ *   GET  /api/shop/products                 — list active products
+ *   GET  /api/shop/config                   — storefront payment config
+ *   POST /api/shop/orders                   — create order with canonical server pricing
+ *   POST /api/shop/mpesa/stk-push           — trigger Safaricom Daraja STK Push
+ *   POST /api/shop/mpesa/callback           — Safaricom STK callback webhook
+ *   POST /api/shop/mpesa/query              — query Safaricom STK Push status
+ *   POST /api/shop/mpesa/c2b-validation     — C2B validation webhook
+ *   POST /api/shop/mpesa/c2b-confirmation   — C2B confirmation webhook
+ *   POST /api/shop/mpesa/manual-verify      — submit manual M-Pesa code for verification
+ *   POST /api/shop/card/initiate            — initiate Flutterwave checkout
+ *   POST /api/shop/card/webhook             — Flutterwave payment webhook
+ *   GET  /api/shop/orders/by-email          — signed-in client order history
+ *   GET  /api/shop/orders/:ref              — poll order & integrity status
+ *
+ * Admin (requireAdmin):
+ *   GET    /api/shop/admin/orders
+ *   PUT    /api/shop/admin/orders/:id/status
+ *   POST   /api/shop/admin/orders/:id/confirm-payment
+ *   POST   /api/shop/admin/orders/:id/reject-payment
+ *   POST   /api/shop/admin/orders/:id/resend-receipt
+ *   GET    /api/shop/admin/integrity-audit
+ *   GET    /api/shop/admin/payment-ledger
+ *   DELETE /api/shop/admin/orders/:id
+ *   GET/POST/PUT/DELETE /api/shop/admin/products...
  */
 const express = require('express');
 const https = require('node:https');
+const crypto = require('node:crypto');
 const { db } = require('../config/database');
-const { requireAdmin } = require('../middleware/auth');
+const { requireAdmin, requireUser } = require('../middleware/auth');
 const rateLimit = require('../middleware/rateLimit');
 const { fail, stringField, validEmail } = require('../utils/validation');
 const { sendOrderConfirmationEmail, sendAdminOrderNotification } = require('../utils/mailer');
+const {
+  computeOrderHmac,
+  verifyOrderHmac,
+  computeOrderAccessToken,
+  verifyOrderAccessToken,
+  sanitizeClientIp,
+  ensureShopPaymentSchema,
+  recordPaymentTransaction,
+  computeCanonicalOrder,
+  findDuplicateExternalReceipt,
+  validateMpesaCodeFormat,
+  fulfillOrderAtomic,
+  runPaymentIntegrityAudit
+} = require('../utils/paymentIntegrity');
 
 const router = express.Router();
 
-// ── Ensure Daraja M-Pesa sandbox configuration fallbacks ─────────────
-if (!process.env.MPESA_CONSUMER_KEY) {
-  process.env.MPESA_CONSUMER_KEY = 'pjaDOP4JrpaRO8t1fLzGw92fPVwmJ9CiEIuKu74Zo5YsiGgw';
-}
-if (!process.env.MPESA_CONSUMER_SECRET) {
-  process.env.MPESA_CONSUMER_SECRET = 'TIzydzTGbuT3TLTDZkDOLhrqOiVNXxUPTAVjGuFrAM2RgHFjGqNmewXOw6niaRLA';
-}
-if (!process.env.MPESA_SHORTCODE) {
-  process.env.MPESA_SHORTCODE = '174379';
-}
-if (!process.env.MPESA_PASSKEY) {
-  process.env.MPESA_PASSKEY = 'bfb279f9aa9bdbcf158e97dd71a467cd2e0c893059b10f78e6b72ada1ed2c919';
-}
-if (!process.env.MPESA_TRANSACTION_TYPE) {
-  process.env.MPESA_TRANSACTION_TYPE = 'CustomerPayBillOnline';
-}
-if (!process.env.MPESA_RECEIVER_PHONE) {
-  process.env.MPESA_RECEIVER_PHONE = '254702588886';
+// Non-production Daraja sandbox convenience defaults (never simulate free orders in production)
+if (process.env.NODE_ENV !== 'production') {
+  if (!process.env.MPESA_TRANSACTION_TYPE) process.env.MPESA_TRANSACTION_TYPE = 'CustomerPayBillOnline';
+  if (!process.env.MPESA_RECEIVER_PHONE) process.env.MPESA_RECEIVER_PHONE = '254702588886';
 }
 
-// ── Schema migration: shop tables ──────────────────────────────────
+// ── Schema initialization & payment integrity migration ─────────────
 db.exec(`
   CREATE TABLE IF NOT EXISTS shop_products (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,6 +103,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_shop_orders_email ON shop_orders(customer_email);
   CREATE INDEX IF NOT EXISTS idx_shop_orders_mpesa ON shop_orders(mpesa_checkout_id);
 `);
+
+ensureShopPaymentSchema(db);
 
 // ── Default Store Products (Website Synchronization) ────────────────
 const INITIAL_PRODUCTS = [
@@ -173,53 +195,134 @@ try {
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-/** Generate order reference: LT-SHOP-2026-XXXX */
+/** Generate unpredictable order reference: LT-SHOP-2026-XXXXXXXX */
 function generateRef() {
   const year = new Date().getFullYear();
-  const rand = Math.floor(1000 + Math.random() * 9000);
-  const ts   = Date.now().toString(36).toUpperCase().slice(-4);
-  return `LT-SHOP-${year}-${rand}${ts}`;
+  const randHex = crypto.randomBytes(2).toString('hex').toUpperCase();
+  const ts = Date.now().toString(36).toUpperCase().slice(-4);
+  return `LT-SHOP-${year}-${randHex}${ts}`;
 }
 
 /** Sanitise a Kenyan phone number to 254XXXXXXXXX */
 function normaliseMpesaPhone(raw) {
-  const digits = String(raw).replace(/\D/g, '');
-  if (/^0[7-9]\d{8}$/.test(digits))  return '254' + digits.slice(1);
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (/^0[7-9]\d{8}$/.test(digits)) return '254' + digits.slice(1);
   if (/^254[7-9]\d{8}$/.test(digits)) return digits;
-  if (/^\+?254[7-9]\d{8}$/.test(digits)) return digits.replace(/^\+/, '');
   throw fail(400, 'Enter a valid Safaricom number (07XX or 254XX format).');
 }
 
-/** Validate that an integer amount is in KES cents (whole KES here) */
-function validAmount(value) {
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 1 || n > 999999) {
-    throw fail(400, 'Invalid order amount.');
+function shouldAllowSimulation() {
+  return process.env.ALLOW_PAYMENT_SIMULATION === 'true' || process.env.NODE_ENV !== 'production';
+}
+
+function syncOrderHmac(orderId) {
+  const fresh = db.prepare('SELECT * FROM shop_orders WHERE id = ?').get(orderId);
+  if (!fresh) return null;
+  const hash = computeOrderHmac(fresh);
+  db.prepare('UPDATE shop_orders SET receipt_hash = ? WHERE id = ?').run(hash, orderId);
+  return { ...fresh, receipt_hash: hash };
+}
+
+function dispatchFulfillmentEmails(order) {
+  if (!order) return;
+  sendOrderConfirmationEmail(order).catch(e => console.error('Customer email notification error:', e));
+  sendAdminOrderNotification(order).catch(e => console.error('Admin email notification error:', e));
+}
+
+function assertValidOptionalToken(req, order, contextLabel) {
+  const token = req.body?.access_token || req.query?.token || req.query?.access_token;
+  if (token !== undefined && token !== null && String(token).trim() !== '') {
+    if (!verifyOrderAccessToken(order.ref, String(token))) {
+      recordPaymentTransaction(db, {
+        orderId: order.id,
+        orderRef: order.ref,
+        eventType: 'integrity_alert',
+        channel: contextLabel,
+        expectedAmount: order.total,
+        status: 'rejected',
+        actor: req.user?.email || 'guest',
+        ipAddress: sanitizeClientIp(req),
+        integrityOk: false,
+        integrityNote: `Invalid access_token presented on ${contextLabel}`
+      });
+      throw fail(403, 'Order access token is invalid or expired.');
+    }
+    return true;
   }
-  return n;
+  return false;
+}
+
+function isOrderAuthorized(req, order) {
+  const token = req.query?.token || req.query?.access_token || req.body?.access_token;
+  if (token && verifyOrderAccessToken(order.ref, String(token))) return true;
+  if (req.user) {
+    if (req.user.role === 'admin') return true;
+    if (String(req.user.email || '').toLowerCase() === String(order.customer_email || '').toLowerCase()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function maskEmail(email) {
+  const s = String(email || '');
+  const idx = s.indexOf('@');
+  if (idx <= 1) return '***';
+  return `${s[0]}***${s.slice(idx)}`;
+}
+
+function formatOrderResponse(order, authorized) {
+  const integrity = verifyOrderHmac(order);
+  const base = {
+    ref: order.ref,
+    status: order.status,
+    payment_status: order.payment_status,
+    payment_method: order.payment_method,
+    payment_channel: order.payment_channel || '',
+    mpesa_receipt: order.mpesa_receipt,
+    submitted_receipt: order.submitted_receipt || null,
+    manual_verification_status: order.manual_verification_status || null,
+    subtotal: order.subtotal,
+    delivery: order.delivery,
+    total: order.total,
+    paid_amount: order.paid_amount,
+    items_json: order.items_json,
+    customer_name: order.customer_name,
+    city: order.city,
+    county: order.county,
+    created_at: order.created_at,
+    verified_at: order.verified_at || null,
+    integrity
+  };
+  if (authorized) {
+    base.id = order.id;
+    base.customer_email = order.customer_email;
+    base.customer_phone = order.customer_phone;
+    base.address = order.address;
+    base.verified_by = order.verified_by || null;
+    base.access_token = computeOrderAccessToken(order.ref);
+  } else {
+    base.customer_email = maskEmail(order.customer_email);
+  }
+  return base;
 }
 
 /**
  * Get a Safaricom Daraja OAuth2 access token.
- * Uses Basic auth with consumer key + secret from env.
  */
 function getDarajaToken() {
   return new Promise((resolve, reject) => {
-    const key    = process.env.MPESA_CONSUMER_KEY;
+    const key = process.env.MPESA_CONSUMER_KEY;
     const secret = process.env.MPESA_CONSUMER_SECRET;
     if (!key || !secret) {
       return reject(fail(503,
-        'M-Pesa credentials are not configured yet. ' +
-        'Please add MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET to .env. ' +
-        'See the M-Pesa Setup Guide for instructions.'
+        'M-Pesa credentials are not configured yet. Please add MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET to .env.'
       ));
     }
 
     const credentials = Buffer.from(`${key}:${secret}`).toString('base64');
-    const isSandbox   = process.env.MPESA_ENVIRONMENT !== 'production';
-    const host        = isSandbox
-      ? 'sandbox.safaricom.co.ke'
-      : 'api.safaricom.co.ke';
+    const isSandbox = process.env.MPESA_ENVIRONMENT !== 'production';
+    const host = isSandbox ? 'sandbox.safaricom.co.ke' : 'api.safaricom.co.ke';
 
     const options = {
       hostname: host,
@@ -251,10 +354,10 @@ function getDarajaToken() {
 /**
  * Send an M-Pesa Express (STK Push) request.
  */
-function sendSTKPush({ token, phone, amount, orderId, ref }) {
+function sendSTKPush({ token, phone, amount, ref }) {
   return new Promise((resolve, reject) => {
-    const shortcode  = process.env.MPESA_SHORTCODE;
-    const passkey    = process.env.MPESA_PASSKEY;
+    const shortcode = process.env.MPESA_SHORTCODE;
+    const passkey = process.env.MPESA_PASSKEY;
     const callbackUrl = process.env.MPESA_CALLBACK_URL ||
       `${process.env.PUBLIC_URL || 'https://logictech.co.ke'}/api/shop/mpesa/callback`;
 
@@ -262,13 +365,10 @@ function sendSTKPush({ token, phone, amount, orderId, ref }) {
       return reject(fail(503, 'M-Pesa shortcode/passkey not configured.'));
     }
 
-    const timestamp = new Date().toISOString()
-      .replace(/[-T:.Z]/g, '').slice(0, 14); // YYYYMMDDHHmmss
-    const password  = Buffer.from(`${shortcode}${passkey}${timestamp}`)
-      .toString('base64');
-
+    const timestamp = new Date().toISOString().replace(/[-T:.Z]/g, '').slice(0, 14);
+    const password = Buffer.from(`${shortcode}${passkey}${timestamp}`).toString('base64');
     const isSandbox = process.env.MPESA_ENVIRONMENT !== 'production';
-    const host      = isSandbox ? 'sandbox.safaricom.co.ke' : 'api.safaricom.co.ke';
+    const host = isSandbox ? 'sandbox.safaricom.co.ke' : 'api.safaricom.co.ke';
 
     const payload = JSON.stringify({
       BusinessShortCode: shortcode,
@@ -300,8 +400,7 @@ function sendSTKPush({ token, phone, amount, orderId, ref }) {
       res.on('data', chunk => { data += chunk; });
       res.on('end', () => {
         try {
-          const json = JSON.parse(data);
-          resolve(json);
+          resolve(JSON.parse(data));
         } catch (_e) {
           reject(fail(502, 'Invalid response from M-Pesa STK Push.'));
         }
@@ -314,23 +413,21 @@ function sendSTKPush({ token, phone, amount, orderId, ref }) {
 }
 
 /**
- * Query Daraja STK Push transaction status
+ * Query Daraja STK Push transaction status.
  */
 function querySTKPush({ token, checkoutRequestId }) {
   return new Promise((resolve, reject) => {
     const shortcode = process.env.MPESA_SHORTCODE;
-    const passkey   = process.env.MPESA_PASSKEY;
+    const passkey = process.env.MPESA_PASSKEY;
 
     if (!shortcode || !passkey) {
       return reject(fail(503, 'M-Pesa shortcode/passkey not configured.'));
     }
 
-    const timestamp = new Date().toISOString()
-      .replace(/[-T:.Z]/g, '').slice(0, 14); // YYYYMMDDHHmmss
-    const password  = Buffer.from(`${shortcode}${passkey}${timestamp}`).toString('base64');
-
+    const timestamp = new Date().toISOString().replace(/[-T:.Z]/g, '').slice(0, 14);
+    const password = Buffer.from(`${shortcode}${passkey}${timestamp}`).toString('base64');
     const isSandbox = process.env.MPESA_ENVIRONMENT !== 'production';
-    const host      = isSandbox ? 'sandbox.safaricom.co.ke' : 'api.safaricom.co.ke';
+    const host = isSandbox ? 'sandbox.safaricom.co.ke' : 'api.safaricom.co.ke';
 
     const payload = JSON.stringify({
       BusinessShortCode: shortcode,
@@ -355,8 +452,7 @@ function querySTKPush({ token, checkoutRequestId }) {
       res.on('data', chunk => { data += chunk; });
       res.on('end', () => {
         try {
-          const json = JSON.parse(data);
-          resolve(json);
+          resolve(JSON.parse(data));
         } catch (_e) {
           reject(fail(502, 'Invalid response from M-Pesa query.'));
         }
@@ -369,58 +465,33 @@ function querySTKPush({ token, checkoutRequestId }) {
 }
 
 /**
- * Fulfill an order when payment is successfully verified.
- * - Updates order payment_status to 'paid' and status to 'Confirmed'
- * - Decrements inventory stock for each purchased item
- * - Triggers branded customer confirmation email & admin alert email
+ * Independently verify a Flutterwave transaction server-side.
  */
-async function fulfillOrderPayment(order, receipt, paymentMethod = 'mpesa') {
-  if (!order) return null;
-  if (order.payment_status === 'paid') return order;
-
-  // 1. Update order status in SQLite
-  db.prepare(`
-    UPDATE shop_orders
-    SET payment_status = 'paid',
-        mpesa_receipt = COALESCE(?, mpesa_receipt),
-        payment_method = ?,
-        status = CASE WHEN status = 'Processing' THEN 'Confirmed' ELSE status END,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `).run(receipt || null, paymentMethod, order.id);
-
-  // 2. Decrement inventory stock
-  try {
-    const items = typeof order.items_json === 'string'
-      ? JSON.parse(order.items_json)
-      : (order.items || []);
-
-    const updateStockStmt = db.prepare(`
-      UPDATE shop_products
-      SET stock = MAX(0, stock - ?),
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `);
-
-    for (const item of items) {
-      if (item.id && item.qty) {
-        updateStockStmt.run(Number(item.qty), Number(item.id));
-      }
-    }
-  } catch (err) {
-    console.error('Error decrementing inventory stock:', err);
-  }
-
-  const updatedOrder = db.prepare('SELECT * FROM shop_orders WHERE id = ?').get(order.id);
-
-  // 3. Send notifications asynchronously
-  sendOrderConfirmationEmail(updatedOrder).catch(e => console.error('Customer email notification error:', e));
-  sendAdminOrderNotification(updatedOrder).catch(e => console.error('Admin email notification error:', e));
-
-  return updatedOrder;
+function verifyFlutterwaveTransaction(flwKey, transactionId) {
+  return new Promise((resolve, reject) => {
+    const options = {
+      hostname: 'api.flutterwave.com',
+      path: `/v3/transactions/${encodeURIComponent(String(transactionId))}/verify`,
+      method: 'GET',
+      headers: { Authorization: `Bearer ${flwKey}` }
+    };
+    const req = https.request(options, (res) => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(data));
+        } catch (_e) {
+          reject(new Error('Invalid Flutterwave verification response'));
+        }
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
 }
 
-// ── Validation helpers ───────────────────────────────────────────────
+// ── Validation helpers ──────────────────────────────────────────────
 
 const KENYA_COUNTIES = new Set([
   'Nairobi','Mombasa','Kisumu','Nakuru','Eldoret / Uasin Gishu','Kiambu',
@@ -433,41 +504,22 @@ const KENYA_COUNTIES = new Set([
   'Garissa','Wajir','Mandera','Turkana'
 ]);
 
-function validateOrderBody(body) {
-  const name  = stringField(body.customer_name,  'Customer name',  120);
+function validateOrderCustomer(body) {
+  const name = stringField(body.customer_name, 'Customer name', 120);
   const email = validEmail(body.customer_email);
-  const phone = stringField(body.customer_phone, 'Phone number',   30);
+  const phone = stringField(body.customer_phone, 'Phone number', 30);
   const county = stringField(body.county, 'County', 60);
   if (!KENYA_COUNTIES.has(county)) throw fail(400, 'Select a valid Kenya county.');
-  const city    = stringField(body.city,    'City',    80);
+  const city = stringField(body.city, 'City', 80);
   const address = stringField(body.address, 'Address', 200);
-
-  // Items: array of { id, name, price, qty }
-  const items = body.items;
-  if (!Array.isArray(items) || items.length === 0) throw fail(400, 'Cart is empty.');
-  if (items.length > 50) throw fail(400, 'Too many items in cart.');
-  for (const item of items) {
-    if (typeof item.id !== 'number') throw fail(400, 'Invalid item ID.');
-    if (typeof item.qty !== 'number' || item.qty < 1 || item.qty > 100) throw fail(400, 'Invalid item quantity.');
-    if (typeof item.price !== 'number' || item.price < 0) throw fail(400, 'Invalid item price.');
-  }
-
-  const subtotal = validAmount(body.subtotal);
-  const delivery = Number(body.delivery);
-  if (![0, 300, 500].includes(delivery)) throw fail(400, 'Invalid delivery fee.');
-  const total = validAmount(body.total);
-  if (total !== subtotal + delivery) throw fail(400, 'Order total mismatch.');
-
   const paymentMethod = ['card', 'cash'].includes(body.payment_method) ? body.payment_method : 'mpesa';
-
-  return { name, email, phone, county, city, address, items, subtotal, delivery, total, paymentMethod };
+  return { name, email, phone, county, city, address, paymentMethod };
 }
 
-// ── Routes ───────────────────────────────────────────────────────────
+// ── Public & Checkout Routes ────────────────────────────────────────
 
 /**
  * GET /api/shop/products
- * Public catalogue list for shop.html storefront
  */
 router.get('/products', (_req, res, next) => {
   try {
@@ -484,29 +536,102 @@ router.get('/products', (_req, res, next) => {
 });
 
 /**
+ * GET /api/shop/config
+ */
+router.get('/config', (_req, res) => {
+  res.json({
+    ok: true,
+    receiver_phone: process.env.MPESA_RECEIVER_PHONE || '0702588886',
+    receiver_name: 'Logic Tech Store',
+    till_number: process.env.MPESA_SHORTCODE || '174379',
+    has_live_daraja: Boolean(process.env.MPESA_CONSUMER_KEY && process.env.MPESA_CONSUMER_SECRET),
+    has_live_card: Boolean(process.env.FLW_SECRET_KEY),
+    allow_simulation: shouldAllowSimulation()
+  });
+});
+
+/**
  * POST /api/shop/orders
- * Create a new shop order (saves to DB, returns ref).
+ * Create order using server-authoritative pricing, stock checks, and audit logging.
  */
 router.post('/orders',
   rateLimit('shop_order', 10, 60_000),
   async (req, res, next) => {
     try {
-      const v = validateOrderBody(req.body);
+      const cust = validateOrderCustomer(req.body);
+      const canonical = computeCanonicalOrder(db, { ...req.body, county: cust.county });
       const ref = generateRef();
+      const channel = cust.paymentMethod === 'cash'
+        ? 'cash_on_delivery'
+        : (cust.paymentMethod === 'card' ? 'card' : 'mpesa');
+      const clientIp = sanitizeClientIp(req);
+      const actor = req.user?.email || cust.email;
 
-      db.prepare(`
-        INSERT INTO shop_orders
-          (ref, customer_name, customer_email, customer_phone,
-           county, city, address, items_json,
-           subtotal, delivery, total, payment_method)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-      `).run(
-        ref, v.name, v.email, v.phone,
-        v.county, v.city, v.address, JSON.stringify(v.items),
-        v.subtotal, v.delivery, v.total, v.paymentMethod
-      );
+      const createTx = db.transaction(() => {
+        const info = db.prepare(`
+          INSERT INTO shop_orders
+            (ref, customer_name, customer_email, customer_phone,
+             county, city, address, items_json,
+             subtotal, delivery, total, payment_method, payment_channel)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `).run(
+          ref, cust.name, cust.email, cust.phone,
+          cust.county, cust.city, cust.address, JSON.stringify(canonical.items),
+          canonical.subtotal, canonical.delivery, canonical.total, cust.paymentMethod, channel
+        );
 
-      res.json({ ok: true, ref });
+        const orderId = Number(info.lastInsertRowid);
+        syncOrderHmac(orderId);
+
+        if (canonical.tamperingDetected) {
+          recordPaymentTransaction(db, {
+            orderId,
+            orderRef: ref,
+            eventType: 'integrity_alert',
+            channel,
+            expectedAmount: canonical.total,
+            receivedAmount: req.body.total !== undefined ? Number(req.body.total) : null,
+            status: 'anomaly',
+            actor,
+            ipAddress: clientIp,
+            integrityOk: false,
+            integrityNote: canonical.tamperingNote,
+            rawPayload: {
+              submittedSubtotal: req.body.subtotal,
+              submittedDelivery: req.body.delivery,
+              submittedTotal: req.body.total
+            }
+          });
+        }
+
+        recordPaymentTransaction(db, {
+          orderId,
+          orderRef: ref,
+          eventType: cust.paymentMethod === 'cash' ? 'cod_order_placed' : 'order_created',
+          channel,
+          expectedAmount: canonical.total,
+          status: 'pending',
+          actor,
+          ipAddress: clientIp,
+          integrityOk: !canonical.tamperingDetected,
+          integrityNote: canonical.tamperingDetected
+            ? 'Canonical server prices applied after client total mismatch'
+            : null
+        });
+      });
+
+      createTx();
+
+      res.json({
+        ok: true,
+        ref,
+        access_token: computeOrderAccessToken(ref),
+        subtotal: canonical.subtotal,
+        delivery: canonical.delivery,
+        total: canonical.total,
+        payment_method: cust.paymentMethod,
+        price_adjusted: canonical.tamperingDetected
+      });
     } catch (err) {
       next(err);
     }
@@ -515,49 +640,100 @@ router.post('/orders',
 
 /**
  * POST /api/shop/mpesa/stk-push
- * Body: { order_ref, phone }
- * Triggers a real Safaricom Daraja STK Push.
+ * Trigger a Safaricom Daraja STK Push for an unpaid order.
  */
 router.post('/mpesa/stk-push',
   rateLimit('mpesa_stk', 5, 60_000),
   async (req, res, next) => {
     try {
-      const ref   = stringField(req.body.order_ref, 'Order reference', 40);
-      const rawPhone = req.body.phone;
-      const phone = normaliseMpesaPhone(rawPhone);
+      const ref = stringField(req.body.order_ref, 'Order reference', 40);
+      const phone = normaliseMpesaPhone(req.body.phone);
+      const clientIp = sanitizeClientIp(req);
+      const actor = req.user?.email || `mpesa:${phone}`;
 
-      // Load order from DB
       const order = db.prepare('SELECT * FROM shop_orders WHERE ref = ?').get(ref);
       if (!order) throw fail(404, 'Order not found. Please restart checkout.');
+
+      assertValidOptionalToken(req, order, 'mpesa_stk');
+
       if (order.payment_status === 'paid') throw fail(409, 'Order is already paid.');
+      if (order.manual_verification_status === 'pending_review') {
+        throw fail(409, 'A manual M-Pesa receipt has already been submitted for verification.');
+      }
       if (order.payment_status === 'processing') {
-        throw fail(409, 'An STK Push is already in progress. Check your phone.');
+        const updatedMs = order.updated_at ? Date.parse(order.updated_at.replace(' ', 'T') + 'Z') : 0;
+        if (!updatedMs || (Date.now() - updatedMs) < 90_000) {
+          throw fail(409, 'An STK Push is already in progress. Check your phone.');
+        }
       }
 
-      // Update phone on order
-      db.prepare(`
-        UPDATE shop_orders SET customer_phone = ?, payment_status = 'processing',
-        updated_at = CURRENT_TIMESTAMP WHERE ref = ?
-      `).run(phone, ref);
-
-      // Check if Daraja live credentials exist
       const hasDaraja = Boolean(process.env.MPESA_CONSUMER_KEY && process.env.MPESA_CONSUMER_SECRET);
+      if (!hasDaraja && !shouldAllowSimulation()) {
+        recordPaymentTransaction(db, {
+          orderId: order.id,
+          orderRef: order.ref,
+          eventType: 'stk_unavailable',
+          channel: 'mpesa_stk',
+          expectedAmount: order.total,
+          status: 'rejected',
+          actor,
+          ipAddress: clientIp,
+          integrityOk: true,
+          integrityNote: 'Live Daraja STK credentials not configured in production; simulation blocked.'
+        });
+        throw fail(503, 'Instant STK Push is undergoing live activation. Please pay directly to 0702588886 via M-Pesa (Option 2) or choose Cash on Delivery.');
+      }
+
+      db.prepare(`
+        UPDATE shop_orders
+        SET customer_phone = ?,
+            payment_method = 'mpesa',
+            payment_channel = 'mpesa_stk',
+            payment_status = 'processing',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(phone, order.id);
+      syncOrderHmac(order.id);
 
       if (!hasDaraja) {
-        // Safe simulation fallback for local development or until Daraja keys are set
         const mockCheckoutId = 'SIM_' + Date.now();
         db.prepare(`
-          UPDATE shop_orders SET mpesa_checkout_id = ?, updated_at = CURRENT_TIMESTAMP
-          WHERE ref = ?
-        `).run(mockCheckoutId, ref);
+          UPDATE shop_orders
+          SET payment_channel = 'mpesa_simulated',
+              mpesa_checkout_id = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(mockCheckoutId, order.id);
 
-        // Auto-confirm after 3.5s to simulate phone STK response
-        setTimeout(async () => {
+        recordPaymentTransaction(db, {
+          orderId: order.id,
+          orderRef: order.ref,
+          eventType: 'stk_initiated',
+          channel: 'mpesa_simulated',
+          externalRef: mockCheckoutId,
+          expectedAmount: order.total,
+          status: 'processing',
+          actor,
+          ipAddress: clientIp,
+          integrityNote: 'Non-production STK simulation initiated'
+        });
+
+        setTimeout(() => {
           try {
-            const mockReceipt = 'QK' + Math.floor(10000000 + Math.random() * 90000000).toString();
+            const mockReceipt = 'SIM' + crypto.randomBytes(4).toString('hex').toUpperCase();
             const currOrder = db.prepare('SELECT * FROM shop_orders WHERE mpesa_checkout_id = ?').get(mockCheckoutId);
             if (currOrder && currOrder.payment_status === 'processing') {
-              await fulfillOrderPayment(currOrder, mockReceipt, 'mpesa_simulated');
+              const result = fulfillOrderAtomic(db, {
+                orderId: currOrder.id,
+                receipt: mockReceipt,
+                channel: 'mpesa_simulated',
+                paymentMethod: 'mpesa',
+                paidAmount: currOrder.total,
+                verifiedBy: 'sandbox_simulator',
+                actor: 'sandbox_simulator',
+                note: 'Non-production sandbox STK completion'
+              });
+              if (!result.alreadyPaid) dispatchFulfillmentEmails(result.order);
             }
           } catch (e) {
             console.error('Simulation payment error:', e);
@@ -568,39 +744,63 @@ router.post('/mpesa/stk-push',
           ok: true,
           checkoutRequestId: mockCheckoutId,
           simulated: true,
-          message: 'STK Push sent to ' + phone + ' (Receiving: ' + (process.env.MPESA_RECEIVER_PHONE || '0702588886') + '). Enter PIN on your phone.'
+          message: 'STK Push sent to ' + phone + ' (Sandbox simulation). Enter PIN on your phone.'
         });
       }
 
-      // Get Daraja token and push
       const token = await getDarajaToken();
       const result = await sendSTKPush({
-        token, phone,
+        token,
+        phone,
         amount: order.total,
-        orderId: order.id,
         ref
       });
 
       if (result.ResponseCode === '0') {
-        // Success — store CheckoutRequestID for callback matching
         db.prepare(`
-          UPDATE shop_orders SET mpesa_checkout_id = ?, updated_at = CURRENT_TIMESTAMP
-          WHERE ref = ?
-        `).run(result.CheckoutRequestID, ref);
+          UPDATE shop_orders
+          SET mpesa_checkout_id = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(result.CheckoutRequestID, order.id);
+
+        recordPaymentTransaction(db, {
+          orderId: order.id,
+          orderRef: order.ref,
+          eventType: 'stk_initiated',
+          channel: 'mpesa_stk',
+          externalRef: result.CheckoutRequestID,
+          expectedAmount: order.total,
+          status: 'processing',
+          actor,
+          ipAddress: clientIp
+        });
 
         return res.json({
           ok: true,
           checkoutRequestId: result.CheckoutRequestID,
           message: 'STK Push sent! Enter your M-Pesa PIN on your phone.'
         });
-      } else {
-        // Daraja returned an error code
-        db.prepare(`
-          UPDATE shop_orders SET payment_status = 'failed', updated_at = CURRENT_TIMESTAMP
-          WHERE ref = ?
-        `).run(ref);
-        throw fail(502, result.CustomerMessage || result.ResponseDescription || 'STK Push failed. Try again.');
       }
+
+      db.prepare(`
+        UPDATE shop_orders SET payment_status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ?
+      `).run(order.id);
+      syncOrderHmac(order.id);
+
+      recordPaymentTransaction(db, {
+        orderId: order.id,
+        orderRef: order.ref,
+        eventType: 'stk_failed',
+        channel: 'mpesa_stk',
+        expectedAmount: order.total,
+        status: 'failed',
+        actor,
+        ipAddress: clientIp,
+        integrityNote: result.CustomerMessage || result.ResponseDescription || 'Daraja rejected STK Push',
+        rawPayload: result
+      });
+
+      throw fail(502, result.CustomerMessage || result.ResponseDescription || 'STK Push failed. Try again.');
     } catch (err) {
       next(err);
     }
@@ -609,45 +809,89 @@ router.post('/mpesa/stk-push',
 
 /**
  * POST /api/shop/mpesa/callback
- * Safaricom Daraja posts payment result here.
- * No auth required — verified by CheckoutRequestID match.
+ * Safaricom Daraja STK Push callback webhook.
  */
-router.post('/mpesa/callback', async (req, res) => {
+router.post('/mpesa/callback', (req, res) => {
   try {
     const body = req.body;
-    const stk  = body?.Body?.stkCallback;
+    const stk = body?.Body?.stkCallback;
     if (!stk) return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
 
-    const checkoutId = stk.CheckoutRequestID;
-    const resultCode = stk.ResultCode;
-    const order = db.prepare('SELECT * FROM shop_orders WHERE mpesa_checkout_id = ?').get(checkoutId);
+    const checkoutId = String(stk.CheckoutRequestID || '');
+    const resultCode = Number(stk.ResultCode);
+    const clientIp = sanitizeClientIp(req);
+    const order = checkoutId
+      ? db.prepare('SELECT * FROM shop_orders WHERE mpesa_checkout_id = ?').get(checkoutId)
+      : null;
 
-    if (resultCode === 0 && order) {
-      // Payment successful
+    if (!order) {
+      recordPaymentTransaction(db, {
+        orderRef: 'UNMATCHED',
+        eventType: 'stk_callback_unmatched',
+        channel: 'mpesa_stk',
+        externalRef: checkoutId || null,
+        status: 'anomaly',
+        actor: 'safaricom_daraja',
+        ipAddress: clientIp,
+        integrityOk: false,
+        integrityNote: `STK callback received for unknown CheckoutRequestID (${checkoutId})`,
+        rawPayload: body
+      });
+      return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+    }
+
+    if (resultCode === 0) {
       const meta = stk.CallbackMetadata?.Item || [];
-      const get  = (name) => meta.find(i => i.Name === name)?.Value;
-      const receipt = get('MpesaReceiptNumber') || null;
+      const getMeta = (name) => meta.find(i => i.Name === name)?.Value;
+      const receipt = getMeta('MpesaReceiptNumber') || checkoutId;
+      const amountVal = getMeta('Amount');
+      const payerPhone = getMeta('PhoneNumber');
 
-      await fulfillOrderPayment(order, receipt, 'mpesa_stk');
-    } else if (order) {
-      // Payment failed or cancelled
-      db.prepare(`
-        UPDATE shop_orders
-        SET payment_status = 'failed', updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(order.id);
+      const result = fulfillOrderAtomic(db, {
+        orderId: order.id,
+        receipt,
+        channel: 'mpesa_stk',
+        paymentMethod: 'mpesa',
+        paidAmount: amountVal !== undefined && amountVal !== null ? Number(amountVal) : order.total,
+        verifiedBy: 'daraja_callback',
+        actor: payerPhone ? `mpesa:${payerPhone}` : 'safaricom_daraja',
+        ipAddress: clientIp,
+        rawPayload: body
+      });
+
+      if (!result.alreadyPaid) {
+        dispatchFulfillmentEmails(result.order);
+      }
+    } else {
+      if (order.payment_status !== 'paid') {
+        db.prepare(`
+          UPDATE shop_orders SET payment_status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ?
+        `).run(order.id);
+        syncOrderHmac(order.id);
+      }
+      recordPaymentTransaction(db, {
+        orderId: order.id,
+        orderRef: order.ref,
+        eventType: 'stk_callback_failed',
+        channel: 'mpesa_stk',
+        externalRef: checkoutId,
+        expectedAmount: order.total,
+        status: 'failed',
+        actor: 'safaricom_daraja',
+        ipAddress: clientIp,
+        integrityNote: `Daraja ResultCode ${resultCode}: ${stk.ResultDesc || 'Cancelled or failed'}`,
+        rawPayload: body
+      });
     }
   } catch (err) {
-    console.error('M-Pesa callback error:', err);
+    console.error('M-Pesa callback processing error:', err.message);
   }
-  // Always respond 200 to Safaricom
   res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
 });
 
 /**
  * POST /api/shop/mpesa/query
  * Actively query Safaricom Daraja STK Push status.
- * Body: { order_ref, checkout_request_id }
  */
 router.post('/mpesa/query',
   rateLimit('mpesa_query', 30, 60_000),
@@ -664,8 +908,17 @@ router.post('/mpesa/query',
       }
 
       if (!order) throw fail(404, 'Order not found.');
+      const authorized = isOrderAuthorized(req, order);
+      assertValidOptionalToken(req, order, 'mpesa_query');
+
       if (order.payment_status === 'paid') {
-        return res.json({ ok: true, paid: true, status: 'paid', receipt: order.mpesa_receipt, order });
+        return res.json({
+          ok: true,
+          paid: true,
+          status: 'paid',
+          receipt: order.mpesa_receipt,
+          order: formatOrderResponse(order, authorized)
+        });
       }
 
       const targetCheckoutId = checkoutId || order.mpesa_checkout_id;
@@ -673,12 +926,8 @@ router.post('/mpesa/query',
         return res.json({ ok: true, paid: false, status: order.payment_status, message: 'No active STK Push found.' });
       }
 
-      if (targetCheckoutId.startsWith('SIM_')) {
-        return res.json({ ok: true, paid: order.payment_status === 'paid', status: order.payment_status });
-      }
-
       const hasDaraja = Boolean(process.env.MPESA_CONSUMER_KEY && process.env.MPESA_CONSUMER_SECRET);
-      if (!hasDaraja) {
+      if (targetCheckoutId.startsWith('SIM_') || !hasDaraja) {
         return res.json({ ok: true, paid: order.payment_status === 'paid', status: order.payment_status });
       }
 
@@ -686,15 +935,48 @@ router.post('/mpesa/query',
       const result = await querySTKPush({ token, checkoutRequestId: targetCheckoutId });
 
       if (result.ResultCode === '0' || result.ResultCode === 0) {
-        const receipt = result.MpesaReceiptNumber || result.CheckoutRequestID;
-        const fulfilled = await fulfillOrderPayment(order, receipt, 'mpesa_stk');
-        return res.json({ ok: true, paid: true, status: 'paid', receipt, order: fulfilled });
-      } else if (result.ResultCode === '1032' || result.ResultCode === 1032) {
+        const receipt = result.MpesaReceiptNumber || order.mpesa_receipt || targetCheckoutId;
+        const fulfilled = fulfillOrderAtomic(db, {
+          orderId: order.id,
+          receipt,
+          channel: 'mpesa_stk',
+          paymentMethod: 'mpesa',
+          paidAmount: order.total,
+          verifiedBy: 'daraja_query',
+          actor: 'safaricom_daraja_query',
+          ipAddress: sanitizeClientIp(req),
+          rawPayload: result
+        });
+        if (!fulfilled.alreadyPaid) dispatchFulfillmentEmails(fulfilled.order);
+        return res.json({
+          ok: true,
+          paid: true,
+          status: 'paid',
+          receipt: fulfilled.order.mpesa_receipt,
+          order: formatOrderResponse(fulfilled.order, authorized)
+        });
+      }
+
+      if (result.ResultCode === '1032' || result.ResultCode === 1032) {
         db.prepare(`UPDATE shop_orders SET payment_status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(order.id);
+        syncOrderHmac(order.id);
+        recordPaymentTransaction(db, {
+          orderId: order.id,
+          orderRef: order.ref,
+          eventType: 'stk_cancelled',
+          channel: 'mpesa_stk',
+          externalRef: targetCheckoutId,
+          expectedAmount: order.total,
+          status: 'failed',
+          actor: 'safaricom_daraja_query',
+          ipAddress: sanitizeClientIp(req),
+          integrityNote: 'STK transaction cancelled by user (ResultCode 1032)',
+          rawPayload: result
+        });
         return res.json({ ok: true, paid: false, status: 'failed', message: 'Transaction cancelled by user.' });
       }
 
-      res.json({ ok: true, paid: false, status: order.payment_status, raw: result });
+      res.json({ ok: true, paid: false, status: order.payment_status });
     } catch (err) {
       next(err);
     }
@@ -704,16 +986,30 @@ router.post('/mpesa/query',
 /**
  * C2B Webhooks: Lipa na M-Pesa Buy Goods (Till) & Paybill
  */
-router.post('/mpesa/c2b-validation', (_req, res) => {
+router.post('/mpesa/c2b-validation', (req, res) => {
+  try {
+    recordPaymentTransaction(db, {
+      orderRef: String(req.body?.BillRefNumber || 'C2B_VALIDATION').trim().slice(0, 60),
+      eventType: 'c2b_validation',
+      channel: 'mpesa_c2b',
+      externalRef: req.body?.TransID || null,
+      receivedAmount: req.body?.TransAmount !== undefined ? Number(req.body.TransAmount) : null,
+      status: 'received',
+      actor: 'safaricom_c2b',
+      ipAddress: sanitizeClientIp(req),
+      rawPayload: req.body
+    });
+  } catch (_e) {}
   res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
 });
 
-router.post('/mpesa/c2b-confirmation', async (req, res) => {
+router.post('/mpesa/c2b-confirmation', (req, res) => {
   try {
-    const { TransID, TransAmount, BillRefNumber, MSISDN } = req.body;
+    const { TransID, TransAmount, BillRefNumber, MSISDN } = req.body || {};
     const ref = BillRefNumber ? String(BillRefNumber).trim() : '';
+    const clientIp = sanitizeClientIp(req);
     let phone = '';
-    try { if (MSISDN) phone = normaliseMpesaPhone(MSISDN); } catch (_) {}
+    try { if (MSISDN) phone = normaliseMpesaPhone(MSISDN); } catch (_e) {}
 
     let order = null;
     if (ref) {
@@ -729,58 +1025,157 @@ router.post('/mpesa/c2b-confirmation', async (req, res) => {
     }
 
     if (order && TransID) {
-      await fulfillOrderPayment(order, TransID, 'mpesa_c2b');
+      const result = fulfillOrderAtomic(db, {
+        orderId: order.id,
+        receipt: TransID,
+        channel: 'mpesa_c2b',
+        paymentMethod: 'mpesa',
+        paidAmount: TransAmount !== undefined && TransAmount !== null ? Number(TransAmount) : order.total,
+        verifiedBy: 'daraja_c2b',
+        actor: phone ? `safaricom_c2b:${phone}` : 'safaricom_c2b',
+        ipAddress: clientIp,
+        rawPayload: req.body
+      });
+      if (!result.alreadyPaid) dispatchFulfillmentEmails(result.order);
+    } else if (TransID) {
+      recordPaymentTransaction(db, {
+        orderRef: ref || 'UNMATCHED_C2B',
+        eventType: 'c2b_unmatched',
+        channel: 'mpesa_c2b',
+        externalRef: String(TransID).trim().toUpperCase(),
+        receivedAmount: TransAmount !== undefined && TransAmount !== null ? Number(TransAmount) : null,
+        status: 'anomaly',
+        actor: phone ? `safaricom_c2b:${phone}` : 'safaricom_c2b',
+        ipAddress: clientIp,
+        integrityOk: false,
+        integrityNote: `Unmatched C2B payment ${TransID} (KES ${TransAmount || '?'})`,
+        rawPayload: req.body
+      });
     }
   } catch (err) {
-    console.error('C2B confirmation error:', err);
+    console.error('C2B confirmation error:', err.message);
   }
   res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
 });
 
 /**
- * GET /api/shop/config
- * Public store config: receiver phone, business name, till number
- */
-router.get('/config', (_req, res) => {
-  res.json({
-    ok: true,
-    receiver_phone: process.env.MPESA_RECEIVER_PHONE || '0702588886',
-    receiver_name: 'Logic Tech Store',
-    till_number: process.env.MPESA_SHORTCODE || '174379',
-    has_live_daraja: Boolean(process.env.MPESA_CONSUMER_KEY && process.env.MPESA_CONSUMER_SECRET)
-  });
-});
-
-/**
  * POST /api/shop/mpesa/manual-verify
- * Customer submits M-Pesa transaction code after paying to 0702588886
- * Body: { order_ref, mpesa_code }
+ * Customer submits M-Pesa transaction code after sending payment to 0702588886.
+ * Rejects duplicates/dummy codes; matches pre-received C2B webhooks automatically or
+ * queues in pending_review for Finance verification (never auto-marks unverified codes paid).
  */
 router.post('/mpesa/manual-verify',
   rateLimit('mpesa_manual', 10, 60_000),
-  async (req, res, next) => {
+  (req, res, next) => {
     try {
       const ref = stringField(req.body.order_ref, 'Order reference', 40);
-      const rawCode = stringField(req.body.mpesa_code, 'M-Pesa transaction code', 20);
-      const code = rawCode.toUpperCase().replace(/\s+/g, '');
-
-      if (!/^[A-Z0-9]{8,15}$/.test(code)) {
-        throw fail(400, 'Enter a valid M-Pesa transaction code (e.g. QK84ND92KL).');
-      }
+      const code = validateMpesaCodeFormat(req.body.mpesa_code);
+      const clientIp = sanitizeClientIp(req);
 
       const order = db.prepare('SELECT * FROM shop_orders WHERE ref = ?').get(ref);
       if (!order) throw fail(404, 'Order not found.');
+      const authorized = isOrderAuthorized(req, order);
+      assertValidOptionalToken(req, order, 'mpesa_manual');
+
       if (order.payment_status === 'paid') {
-        return res.json({ ok: true, message: 'Order is already marked as paid.', order });
+        return res.json({
+          ok: true,
+          paid: true,
+          message: 'Order is already verified as paid.',
+          receipt: order.mpesa_receipt,
+          order: formatOrderResponse(order, authorized)
+        });
       }
 
-      const fulfilled = await fulfillOrderPayment(order, code, 'mpesa_manual');
+      const dup = findDuplicateExternalReceipt(db, code, order.id);
+      if (dup) {
+        recordPaymentTransaction(db, {
+          orderId: order.id,
+          orderRef: order.ref,
+          eventType: 'integrity_alert',
+          channel: 'mpesa_manual',
+          externalRef: code,
+          expectedAmount: order.total,
+          status: 'rejected',
+          actor: req.user?.email || order.customer_email,
+          ipAddress: clientIp,
+          integrityOk: false,
+          integrityNote: `Duplicate manual code attempt (${code} already bound to ${dup.order.ref})`
+        });
+        throw fail(409, `Transaction code ${code} has already been submitted on order ${dup.order.ref}.`);
+      }
+
+      // Check if Safaricom C2B webhook already delivered a verified unmatched transaction matching this code
+      const verifiedC2b = db.prepare(`
+        SELECT id, received_amount, actor
+        FROM payment_transactions
+        WHERE UPPER(external_ref) = ? AND event_type = 'c2b_unmatched' AND actor LIKE 'safaricom_c2b%'
+        ORDER BY id DESC LIMIT 1
+      `).get(code);
+
+      if (verifiedC2b && Number(verifiedC2b.received_amount || 0) >= Number(order.total)) {
+        const fulfilled = fulfillOrderAtomic(db, {
+          orderId: order.id,
+          receipt: code,
+          channel: 'mpesa_c2b',
+          paymentMethod: 'mpesa',
+          paidAmount: Number(verifiedC2b.received_amount),
+          verifiedBy: 'c2b_reconciled',
+          actor: req.user?.email || order.customer_email,
+          ipAddress: clientIp,
+          note: `Reconciled against C2B webhook tx #${verifiedC2b.id}`
+        });
+        if (!fulfilled.alreadyPaid) dispatchFulfillmentEmails(fulfilled.order);
+        return res.json({
+          ok: true,
+          paid: true,
+          pending_review: false,
+          message: 'Payment reconciled & verified via M-Pesa! Your order is confirmed.',
+          receipt: code,
+          order: formatOrderResponse(fulfilled.order, authorized)
+        });
+      }
+
+      const submitTx = db.transaction(() => {
+        db.prepare(`
+          UPDATE shop_orders
+          SET payment_method = 'mpesa',
+              payment_channel = 'mpesa_manual',
+              payment_status = 'processing',
+              submitted_receipt = ?,
+              manual_verification_status = 'pending_review',
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND payment_status != 'paid'
+        `).run(code, order.id);
+
+        const fresh = syncOrderHmac(order.id);
+
+        recordPaymentTransaction(db, {
+          orderId: order.id,
+          orderRef: order.ref,
+          eventType: 'manual_code_submitted',
+          channel: 'mpesa_manual',
+          externalRef: code,
+          expectedAmount: order.total,
+          status: 'pending_review',
+          actor: req.user?.email || order.customer_email,
+          ipAddress: clientIp,
+          integrityOk: true,
+          integrityNote: `Manual M-Pesa code ${code} queued for finance confirmation`
+        });
+
+        return fresh;
+      });
+
+      const updated = submitTx();
 
       res.json({
         ok: true,
-        message: 'Payment verified successfully! Your order is now confirmed.',
+        paid: false,
+        pending_review: true,
+        message: 'M-Pesa code submitted! Finance is verifying your transfer to 0702588886.',
         receipt: code,
-        order: fulfilled
+        order: formatOrderResponse(updated, authorized)
       });
     } catch (err) {
       next(err);
@@ -789,36 +1184,86 @@ router.post('/mpesa/manual-verify',
 );
 
 /**
- * Card Payments: Initiate & Webhook
+ * POST /api/shop/card/initiate
+ * Card payment initiation via Flutterwave (never simulates free paid orders in production).
  */
-router.post('/api/shop/card/initiate',
+router.post('/card/initiate',
   rateLimit('card_init', 10, 60_000),
-  async (req, res, next) => {
+  (req, res, next) => {
     try {
       const ref = stringField(req.body.order_ref, 'Order reference', 40);
+      const clientIp = sanitizeClientIp(req);
+      const actor = req.user?.email || 'guest';
+
       const order = db.prepare('SELECT * FROM shop_orders WHERE ref = ?').get(ref);
       if (!order) throw fail(404, 'Order not found.');
+      const authorized = isOrderAuthorized(req, order);
+      assertValidOptionalToken(req, order, 'card_initiate');
+
+      if (order.payment_status === 'paid') {
+        return res.json({
+          ok: true,
+          receipt: order.mpesa_receipt,
+          order: formatOrderResponse(order, authorized),
+          message: 'Order is already paid.'
+        });
+      }
 
       const flwKey = process.env.FLW_SECRET_KEY;
       if (!flwKey) {
-        // Safe simulation fallback for Card payment
-        const mockReceipt = 'FLW-' + Date.now().toString(36).toUpperCase();
-        const fulfilled = await fulfillOrderPayment(order, mockReceipt, 'card_simulated');
+        if (!shouldAllowSimulation()) {
+          recordPaymentTransaction(db, {
+            orderId: order.id,
+            orderRef: order.ref,
+            eventType: 'card_unavailable',
+            channel: 'card_flutterwave',
+            expectedAmount: order.total,
+            status: 'rejected',
+            actor,
+            ipAddress: clientIp,
+            integrityNote: 'FLW_SECRET_KEY not configured in production; card simulation blocked.'
+          });
+          throw fail(503, 'Card checkout is undergoing live gateway activation. Please pay via Direct M-Pesa (0702588886) or Cash on Delivery.');
+        }
+
+        const mockReceipt = 'FLW-SIM-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+        const fulfilled = fulfillOrderAtomic(db, {
+          orderId: order.id,
+          receipt: mockReceipt,
+          channel: 'card_simulated',
+          paymentMethod: 'card',
+          paidAmount: order.total,
+          verifiedBy: 'sandbox_simulator',
+          actor,
+          ipAddress: clientIp,
+          note: 'Non-production sandbox card payment'
+        });
+        if (!fulfilled.alreadyPaid) dispatchFulfillmentEmails(fulfilled.order);
         return res.json({
           ok: true,
           simulated: true,
           receipt: mockReceipt,
-          order: fulfilled,
-          message: 'Card payment processed successfully.'
+          order: formatOrderResponse(fulfilled.order, authorized),
+          message: 'Card payment processed (sandbox simulation).'
         });
       }
 
-      // Flutterwave standard checkout payload
+      db.prepare(`
+        UPDATE shop_orders
+        SET payment_method = 'card',
+            payment_channel = 'card_flutterwave',
+            payment_status = 'processing',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(order.id);
+      syncOrderHmac(order.id);
+
+      const accessToken = computeOrderAccessToken(order.ref);
       const flwPayload = JSON.stringify({
         tx_ref: order.ref,
         amount: order.total,
         currency: 'KES',
-        redirect_url: `${process.env.PUBLIC_URL || 'https://logictech.co.ke'}/shop.html?payment=complete&ref=${order.ref}`,
+        redirect_url: `${process.env.PUBLIC_URL || 'https://logictech.co.ke'}/shop.html?payment=complete&ref=${encodeURIComponent(order.ref)}&token=${encodeURIComponent(accessToken)}`,
         customer: {
           email: order.customer_email,
           phonenumber: order.customer_phone,
@@ -849,9 +1294,19 @@ router.post('/api/shop/card/initiate',
           try {
             const json = JSON.parse(data);
             if (json.status === 'success' && json.data?.link) {
+              recordPaymentTransaction(db, {
+                orderId: order.id,
+                orderRef: order.ref,
+                eventType: 'card_initiated',
+                channel: 'card_flutterwave',
+                expectedAmount: order.total,
+                status: 'processing',
+                actor,
+                ipAddress: clientIp
+              });
               return res.json({ ok: true, payment_url: json.data.link });
             }
-            throw new Error(json.message || 'Failed to initiate card gateway.');
+            next(fail(502, json.message || 'Failed to initiate card gateway.'));
           } catch (e) {
             next(fail(502, `Card gateway error: ${e.message}`));
           }
@@ -866,45 +1321,152 @@ router.post('/api/shop/card/initiate',
   }
 );
 
+/**
+ * POST /api/shop/card/webhook
+ * Flutterwave webhook — enforces mandatory webhook hash verification & server-side tx verification.
+ */
 router.post('/card/webhook', async (req, res) => {
+  const clientIp = sanitizeClientIp(req);
   try {
     const signature = req.headers['verif-hash'];
     const expectedHash = process.env.FLW_WEBHOOK_HASH;
-    if (expectedHash && signature !== expectedHash) {
+    if (!expectedHash || signature !== expectedHash) {
+      recordPaymentTransaction(db, {
+        orderRef: req.body?.data?.txRef || req.body?.data?.tx_ref || 'UNKNOWN',
+        eventType: 'integrity_alert',
+        channel: 'card_flutterwave',
+        status: 'rejected',
+        actor: 'flutterwave_webhook',
+        ipAddress: clientIp,
+        integrityOk: false,
+        integrityNote: 'Card webhook rejected: missing FLW_WEBHOOK_HASH or invalid verif-hash header'
+      });
       return res.status(401).end();
     }
 
-    const { status, txRef, id } = req.body?.data || {};
+    const data = req.body?.data || {};
+    const txRef = data.txRef || data.tx_ref;
+    const status = String(data.status || '').toLowerCase();
+    const txId = data.id;
+
     if (status === 'successful' && txRef) {
-      const order = db.prepare('SELECT * FROM shop_orders WHERE ref = ?').get(txRef);
-      if (order && order.payment_status !== 'paid') {
-        await fulfillOrderPayment(order, `FLW-${id || txRef}`, 'card');
+      const order = db.prepare('SELECT * FROM shop_orders WHERE ref = ?').get(String(txRef));
+      if (!order) {
+        recordPaymentTransaction(db, {
+          orderRef: String(txRef),
+          eventType: 'card_webhook_unmatched',
+          channel: 'card_flutterwave',
+          externalRef: txId ? `FLW-${txId}` : null,
+          status: 'anomaly',
+          actor: 'flutterwave_webhook',
+          ipAddress: clientIp,
+          integrityOk: false,
+          integrityNote: 'Flutterwave webhook matched no order reference',
+          rawPayload: req.body
+        });
+        return res.status(200).end();
       }
+
+      let verifiedAmount = Number(data.charged_amount ?? data.amount ?? order.total);
+      let verifiedCurrency = String(data.currency || 'KES').toUpperCase();
+
+      const flwKey = process.env.FLW_SECRET_KEY;
+      if (flwKey && txId) {
+        const verification = await verifyFlutterwaveTransaction(flwKey, txId);
+        const vData = verification?.data;
+        if (
+          verification?.status !== 'success' ||
+          String(vData?.status || '').toLowerCase() !== 'successful' ||
+          String(vData?.tx_ref || '') !== order.ref
+        ) {
+          recordPaymentTransaction(db, {
+            orderId: order.id,
+            orderRef: order.ref,
+            eventType: 'integrity_alert',
+            channel: 'card_flutterwave',
+            externalRef: `FLW-${txId}`,
+            expectedAmount: order.total,
+            status: 'rejected',
+            actor: 'flutterwave_webhook',
+            ipAddress: clientIp,
+            integrityOk: false,
+            integrityNote: 'Flutterwave /verify check mismatched transaction reference or status',
+            rawPayload: verification
+          });
+          return res.status(200).end();
+        }
+        verifiedAmount = Number(vData.charged_amount ?? vData.amount ?? verifiedAmount);
+        verifiedCurrency = String(vData.currency || verifiedCurrency).toUpperCase();
+      }
+
+      if (verifiedCurrency !== 'KES') {
+        recordPaymentTransaction(db, {
+          orderId: order.id,
+          orderRef: order.ref,
+          eventType: 'integrity_alert',
+          channel: 'card_flutterwave',
+          externalRef: txId ? `FLW-${txId}` : String(txRef),
+          expectedAmount: order.total,
+          receivedAmount: verifiedAmount,
+          currency: verifiedCurrency,
+          status: 'anomaly',
+          actor: 'flutterwave_webhook',
+          ipAddress: clientIp,
+          integrityOk: false,
+          integrityNote: `Unexpected payment currency ${verifiedCurrency} (expected KES)`
+        });
+        return res.status(200).end();
+      }
+
+      const result = fulfillOrderAtomic(db, {
+        orderId: order.id,
+        receipt: `FLW-${txId || txRef}`,
+        channel: 'card_flutterwave',
+        paymentMethod: 'card',
+        paidAmount: verifiedAmount,
+        verifiedBy: 'flutterwave_webhook',
+        actor: 'flutterwave_webhook',
+        ipAddress: clientIp,
+        rawPayload: req.body
+      });
+      if (!result.alreadyPaid) dispatchFulfillmentEmails(result.order);
     }
   } catch (err) {
-    console.error('Card webhook error:', err);
+    console.error('Card webhook error:', err.message);
   }
   res.status(200).end();
 });
 
 /**
  * GET /api/shop/orders/by-email?email=...
- * Client portal: fetch a client's orders by email address.
- * Rate-limited; returns safe subset of fields (no full address details).
+ * Authenticated client portal: requires signed-in user matching the email (or admin).
  */
 router.get('/orders/by-email',
+  requireUser,
   rateLimit('shop_by_email', 20, 60_000),
   (req, res, next) => {
     try {
-      const email = validEmail(req.query.email || '');
-      const orders = db.prepare(`
-        SELECT ref, status, payment_status, mpesa_receipt, total, items_json,
-               customer_name, city, county, created_at
+      const requestedEmail = req.query.email
+        ? validEmail(req.query.email)
+        : validEmail(req.user.email);
+
+      if (req.user.role !== 'admin' && req.user.email.toLowerCase() !== requestedEmail) {
+        throw fail(403, 'You may only view your own order history.');
+      }
+
+      const rows = db.prepare(`
+        SELECT id, ref, status, payment_status, payment_method, payment_channel,
+               mpesa_receipt, submitted_receipt, manual_verification_status,
+               subtotal, delivery, total, paid_amount, items_json,
+               customer_name, customer_email, customer_phone, address,
+               city, county, receipt_hash, verified_at, verified_by, created_at
         FROM shop_orders
-        WHERE customer_email = ?
+        WHERE LOWER(customer_email) = LOWER(?)
         ORDER BY created_at DESC
         LIMIT 50
-      `).all(email);
+      `).all(requestedEmail);
+
+      const orders = rows.map(o => formatOrderResponse(o, true));
       res.json({ ok: true, orders });
     } catch (err) {
       next(err);
@@ -914,46 +1476,57 @@ router.get('/orders/by-email',
 
 /**
  * GET /api/shop/orders/:ref
- * Poll payment status (called by frontend every 3s after STK push).
+ * Poll order status & integrity metadata (with token/owner authorization for PII).
  */
 router.get('/orders/:ref',
   rateLimit('shop_poll', 60, 60_000),
   (req, res, next) => {
     try {
       const ref = stringField(req.params.ref, 'Order reference', 40);
-      const order = db.prepare(`
-        SELECT ref, status, payment_status, mpesa_receipt, total, items_json,
-               customer_name, customer_email, city, county, created_at
-        FROM shop_orders WHERE ref = ?
-      `).get(ref);
-      if (!order) throw fail(404, 'Order not found.');
-      res.json({ ok: true, order });
+      const row = db.prepare('SELECT * FROM shop_orders WHERE ref = ?').get(ref);
+      if (!row) throw fail(404, 'Order not found.');
+
+      const token = req.query?.token || req.query?.access_token;
+      if (token && !verifyOrderAccessToken(ref, String(token))) {
+        throw fail(403, 'Invalid receipt access token.');
+      }
+
+      const authorized = isOrderAuthorized(req, row);
+      const order = formatOrderResponse(row, authorized);
+      res.json({ ok: true, order, authorized, integrity: order.integrity });
     } catch (err) {
       next(err);
     }
   }
 );
 
-// ── Admin routes ─────────────────────────────────────────────────────
+// ── Admin routes ────────────────────────────────────────────────────
 
 /**
  * GET /api/shop/admin/orders
- * Admin: list all orders, newest first.
  */
 router.get('/admin/orders', requireAdmin, (req, res, next) => {
   try {
-    const page  = Math.max(1, Number(req.query.page) || 1);
+    const page = Math.max(1, Number(req.query.page) || 1);
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
     const offset = (page - 1) * limit;
 
-    const orders = db.prepare(`
+    const rows = db.prepare(`
       SELECT id, ref, customer_name, customer_email, customer_phone,
              county, city, address, items_json, subtotal, delivery, total,
-             payment_method, payment_status, mpesa_receipt, status, created_at
+             payment_method, payment_channel, payment_status, mpesa_receipt,
+             submitted_receipt, manual_verification_status, paid_amount,
+             verified_at, verified_by, receipt_hash, status, created_at, updated_at
       FROM shop_orders
       ORDER BY created_at DESC
       LIMIT ? OFFSET ?
     `).all(limit, offset);
+
+    const orders = rows.map(o => ({
+      ...o,
+      integrity: verifyOrderHmac(o),
+      access_token: computeOrderAccessToken(o.ref)
+    }));
 
     const { count } = db.prepare('SELECT COUNT(*) AS count FROM shop_orders').get();
     res.json({ ok: true, orders, total: count, page, limit });
@@ -964,13 +1537,12 @@ router.get('/admin/orders', requireAdmin, (req, res, next) => {
 
 /**
  * PUT /api/shop/admin/orders/:id/status
- * Admin: update order fulfilment status.
  */
-const ORDER_STATUSES = new Set(['Processing','Confirmed','Shipped','Delivered','Cancelled']);
+const ORDER_STATUSES = new Set(['Processing', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled']);
 
 router.put('/admin/orders/:id/status', requireAdmin, (req, res, next) => {
   try {
-    const id     = Number(req.params.id);
+    const id = Number(req.params.id);
     const status = stringField(req.body.status, 'Status', 20);
     if (!ORDER_STATUSES.has(status)) throw fail(400, 'Invalid order status.');
     const info = db.prepare(`
@@ -985,17 +1557,109 @@ router.put('/admin/orders/:id/status', requireAdmin, (req, res, next) => {
 
 /**
  * POST /api/shop/admin/orders/:id/confirm-payment
- * Admin: manually mark an order as paid (e.g. manual Till payment or Bank Wire)
+ * Atomically confirm/verify an order payment with duplicate guard, HMAC seal & audit trail.
  */
-router.post('/admin/orders/:id/confirm-payment', requireAdmin, async (req, res, next) => {
+router.post('/admin/orders/:id/confirm-payment', requireAdmin, (req, res, next) => {
   try {
     const id = Number(req.params.id);
-    const receipt = req.body.receipt ? String(req.body.receipt).trim().toUpperCase() : `ADM-${Date.now().toString(36).toUpperCase()}`;
     const order = db.prepare('SELECT * FROM shop_orders WHERE id = ?').get(id);
     if (!order) throw fail(404, 'Order not found.');
 
-    const updated = await fulfillOrderPayment(order, receipt, order.payment_method || 'admin_manual');
-    res.json({ ok: true, message: 'Order payment confirmed & stock updated.', order: updated });
+    const rawReceipt = req.body.receipt
+      ? String(req.body.receipt).trim().toUpperCase()
+      : (order.submitted_receipt || (order.payment_method === 'cash' ? `CASH-${order.ref}` : `ADM-${Date.now().toString(36).toUpperCase()}`));
+
+    const paidAmount = req.body.paid_amount !== undefined && req.body.paid_amount !== ''
+      ? Number(req.body.paid_amount)
+      : order.total;
+
+    const result = fulfillOrderAtomic(db, {
+      orderId: order.id,
+      receipt: rawReceipt,
+      channel: order.payment_channel || (order.payment_method === 'cash' ? 'cash_on_delivery' : 'admin_manual'),
+      paymentMethod: order.payment_method || 'mpesa',
+      paidAmount,
+      verifiedBy: `admin:${req.user.email}`,
+      actor: `admin:${req.user.email}`,
+      ipAddress: sanitizeClientIp(req),
+      note: req.body.note ? String(req.body.note).slice(0, 300) : null,
+      allowPartialOverride: Boolean(req.body.allow_partial)
+    });
+
+    if (!result.alreadyPaid) {
+      dispatchFulfillmentEmails(result.order);
+    }
+
+    res.json({
+      ok: true,
+      alreadyPaid: result.alreadyPaid,
+      message: result.alreadyPaid
+        ? 'Order was already marked as paid.'
+        : 'Payment verified atomically, HMAC sealed & inventory updated.',
+      order: {
+        ...result.order,
+        integrity: verifyOrderHmac(result.order),
+        access_token: computeOrderAccessToken(result.order.ref)
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /api/shop/admin/orders/:id/reject-payment
+ * Reject a pending manual M-Pesa submission and log audit trail.
+ */
+router.post('/admin/orders/:id/reject-payment', requireAdmin, (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const reason = stringField(req.body.reason || 'Submitted transaction code could not be verified on M-Pesa statement.', 'Reason', 300);
+    const order = db.prepare('SELECT * FROM shop_orders WHERE id = ?').get(id);
+    if (!order) throw fail(404, 'Order not found.');
+    if (order.payment_status === 'paid') {
+      throw fail(409, 'Cannot reject an order that is already confirmed as paid.');
+    }
+
+    const rejectTx = db.transaction(() => {
+      db.prepare(`
+        UPDATE shop_orders
+        SET payment_status = 'failed',
+            manual_verification_status = 'rejected',
+            verified_by = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(`admin:${req.user.email}`, order.id);
+
+      const updated = syncOrderHmac(order.id);
+
+      recordPaymentTransaction(db, {
+        orderId: order.id,
+        orderRef: order.ref,
+        eventType: 'manual_code_rejected',
+        channel: order.payment_channel || 'mpesa_manual',
+        externalRef: order.submitted_receipt || null,
+        expectedAmount: order.total,
+        status: 'rejected',
+        actor: `admin:${req.user.email}`,
+        ipAddress: sanitizeClientIp(req),
+        integrityOk: false,
+        integrityNote: reason
+      });
+
+      return updated;
+    });
+
+    const updated = rejectTx();
+    res.json({
+      ok: true,
+      message: 'Payment verification rejected and recorded in audit ledger.',
+      order: {
+        ...updated,
+        integrity: verifyOrderHmac(updated),
+        access_token: computeOrderAccessToken(updated.ref)
+      }
+    });
   } catch (err) {
     next(err);
   }
@@ -1003,7 +1667,6 @@ router.post('/admin/orders/:id/confirm-payment', requireAdmin, async (req, res, 
 
 /**
  * POST /api/shop/admin/orders/:id/resend-receipt
- * Admin: re-send branded receipt email to customer
  */
 router.post('/admin/orders/:id/resend-receipt', requireAdmin, async (req, res, next) => {
   try {
@@ -1012,7 +1675,61 @@ router.post('/admin/orders/:id/resend-receipt', requireAdmin, async (req, res, n
     if (!order) throw fail(404, 'Order not found.');
 
     const mailRes = await sendOrderConfirmationEmail(order);
-    res.json({ ok: true, message: mailRes ? 'Receipt email resent successfully.' : 'Email transport skipped or not configured.' });
+    res.json({
+      ok: true,
+      message: mailRes ? 'Receipt email resent successfully.' : 'Email transport skipped or not configured.'
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/shop/admin/integrity-audit
+ * Real-time financial integrity scan across shop_orders & payment_transactions.
+ */
+router.get('/admin/integrity-audit', requireAdmin, (_req, res, next) => {
+  try {
+    const audit = runPaymentIntegrityAudit(db);
+    res.json({ ok: true, ...audit });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/shop/admin/payment-ledger
+ * Paginated immutable transaction audit ledger.
+ */
+router.get('/admin/payment-ledger', requireAdmin, (req, res, next) => {
+  try {
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+    const offset = (page - 1) * limit;
+    const alertsOnly = req.query.alerts_only === '1' || req.query.alerts_only === 'true';
+    const orderRef = req.query.order_ref ? String(req.query.order_ref).trim() : '';
+
+    const clauses = [];
+    const params = [];
+    if (alertsOnly) clauses.push("(integrity_ok = 0 OR status IN ('anomaly', 'rejected'))");
+    if (orderRef) {
+      clauses.push('order_ref = ?');
+      params.push(orderRef);
+    }
+    const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+
+    const entries = db.prepare(`
+      SELECT id, order_id, order_ref, event_type, channel, external_ref,
+             expected_amount, received_amount, currency, status, actor,
+             ip_address, integrity_ok, integrity_note, created_at
+      FROM payment_transactions
+      ${whereSql}
+      ORDER BY id DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+
+    const { count } = db.prepare(`SELECT COUNT(*) AS count FROM payment_transactions ${whereSql}`).get(...params);
+    res.json({ ok: true, entries, total: count, page, limit });
   } catch (err) {
     next(err);
   }
@@ -1020,49 +1737,58 @@ router.post('/admin/orders/:id/resend-receipt', requireAdmin, async (req, res, n
 
 /**
  * DELETE /api/shop/admin/orders/:id
- * Admin: delete an order (e.g. test orders).
  */
 router.delete('/admin/orders/:id', requireAdmin, (req, res, next) => {
   try {
     const id = Number(req.params.id);
-    const info = db.prepare('DELETE FROM shop_orders WHERE id = ?').run(id);
-    if (!info.changes) throw fail(404, 'Order not found.');
+    const order = db.prepare('SELECT id, ref, total, payment_status FROM shop_orders WHERE id = ?').get(id);
+    if (!order) throw fail(404, 'Order not found.');
+
+    const delTx = db.transaction(() => {
+      recordPaymentTransaction(db, {
+        orderId: null,
+        orderRef: order.ref,
+        eventType: 'order_deleted',
+        expectedAmount: order.total,
+        status: order.payment_status,
+        actor: `admin:${req.user.email}`,
+        ipAddress: sanitizeClientIp(req),
+        integrityNote: `Admin deleted order #${order.id} (${order.ref})`
+      });
+      db.prepare('DELETE FROM shop_orders WHERE id = ?').run(id);
+    });
+    delTx();
+
     res.json({ ok: true, id });
   } catch (err) {
     next(err);
   }
 });
 
-// ── Admin: Product / Inventory Management ─────────────────────────
+// ── Admin: Product / Inventory Management ───────────────────────────
 
-/**
- * GET /api/shop/admin/products
- */
-router.get('/admin/products', requireAdmin, (req, res, next) => {
+router.get('/admin/products', requireAdmin, (_req, res, next) => {
   try {
     const products = db.prepare(`
       SELECT id, name, description, category, price, stock, sku, image_url, status, created_at, updated_at
       FROM shop_products ORDER BY created_at DESC
     `).all();
     const totalActive = products.filter(p => p.status === 'active').length;
-    const outOfStock  = products.filter(p => p.stock === 0 && p.status === 'active').length;
-    const lowStock    = products.filter(p => p.stock > 0 && p.stock <= 5 && p.status === 'active').length;
+    const outOfStock = products.filter(p => p.stock === 0 && p.status === 'active').length;
+    const lowStock = products.filter(p => p.stock > 0 && p.stock <= 5 && p.status === 'active').length;
     res.json({ ok: true, products, stats: { total: products.length, totalActive, outOfStock, lowStock } });
   } catch (err) { next(err); }
 });
 
-/**
- * POST /api/shop/admin/products — create product
- */
 router.post('/admin/products', requireAdmin, (req, res, next) => {
   try {
-    const name        = stringField(req.body.name, 'Name', 200);
+    const name = stringField(req.body.name, 'Name', 200);
     const description = (req.body.description || '').slice(0, 2000);
-    const category    = (req.body.category || 'General').slice(0, 100);
-    const price       = Number(req.body.price);
-    const stock       = Number(req.body.stock ?? 0);
-    const sku         = (req.body.sku || '').slice(0, 100) || null;
-    const image_url   = (req.body.image_url || '').slice(0, 500);
+    const category = (req.body.category || 'General').slice(0, 100);
+    const price = Number(req.body.price);
+    const stock = Number(req.body.stock ?? 0);
+    const sku = (req.body.sku || '').slice(0, 100) || null;
+    const image_url = (req.body.image_url || '').slice(0, 500);
 
     if (!name || name.length < 2) throw fail(400, 'Product name must be at least 2 characters.');
     if (!Number.isInteger(price) || price < 0) throw fail(400, 'Price must be a non-negative integer (KES).');
@@ -1078,23 +1804,20 @@ router.post('/admin/products', requireAdmin, (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-/**
- * PUT /api/shop/admin/products/:id — update product
- */
 router.put('/admin/products/:id', requireAdmin, (req, res, next) => {
   try {
     const id = Number(req.params.id);
     const existing = db.prepare('SELECT * FROM shop_products WHERE id = ?').get(id);
     if (!existing) throw fail(404, 'Product not found.');
 
-    const name        = req.body.name        !== undefined ? stringField(req.body.name, 'Name', 200)   : existing.name;
+    const name = req.body.name !== undefined ? stringField(req.body.name, 'Name', 200) : existing.name;
     const description = req.body.description !== undefined ? String(req.body.description).slice(0, 2000) : existing.description;
-    const category    = req.body.category    !== undefined ? String(req.body.category).slice(0, 100)    : existing.category;
-    const price       = req.body.price       !== undefined ? Number(req.body.price)                     : existing.price;
-    const stock       = req.body.stock       !== undefined ? Number(req.body.stock)                     : existing.stock;
-    const sku         = req.body.sku         !== undefined ? (String(req.body.sku).slice(0, 100) || null) : existing.sku;
-    const image_url   = req.body.image_url   !== undefined ? String(req.body.image_url).slice(0, 500)   : existing.image_url;
-    const status      = req.body.status      !== undefined ? String(req.body.status)                    : existing.status;
+    const category = req.body.category !== undefined ? String(req.body.category).slice(0, 100) : existing.category;
+    const price = req.body.price !== undefined ? Number(req.body.price) : existing.price;
+    const stock = req.body.stock !== undefined ? Number(req.body.stock) : existing.stock;
+    const sku = req.body.sku !== undefined ? (String(req.body.sku).slice(0, 100) || null) : existing.sku;
+    const image_url = req.body.image_url !== undefined ? String(req.body.image_url).slice(0, 500) : existing.image_url;
+    const status = req.body.status !== undefined ? String(req.body.status) : existing.status;
 
     if (!Number.isInteger(price) || price < 0) throw fail(400, 'Price must be a non-negative integer (KES).');
     if (!Number.isInteger(stock) || stock < 0) throw fail(400, 'Stock must be a non-negative integer.');
@@ -1110,9 +1833,6 @@ router.put('/admin/products/:id', requireAdmin, (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-/**
- * DELETE /api/shop/admin/products/:id
- */
 router.delete('/admin/products/:id', requireAdmin, (req, res, next) => {
   try {
     const id = Number(req.params.id);
@@ -1122,10 +1842,6 @@ router.delete('/admin/products/:id', requireAdmin, (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-/**
- * POST /api/shop/admin/products/sync-defaults
- * Sync/restore initial 12 store products from website catalog
- */
 router.post('/admin/products/sync-defaults', requireAdmin, (_req, res, next) => {
   try {
     const insertStmt = db.prepare(`
@@ -1154,4 +1870,3 @@ router.post('/admin/products/sync-defaults', requireAdmin, (_req, res, next) => 
 });
 
 module.exports = router;
-

@@ -111,6 +111,22 @@ async function sendBrandedEmail({ to, subject, preheader, headline, contentHtml,
   });
 }
 
+function escapeEmailHtml(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatPaymentMethodLabel(method) {
+  const m = String(method || 'mpesa').toLowerCase();
+  if (m === 'cash' || m.startsWith('cash_')) return 'Cash on Delivery';
+  if (m === 'card' || m.startsWith('card_') || m === 'flutterwave') return 'Credit / Debit Card';
+  return 'Lipa na M-Pesa';
+}
+
 /**
  * Send order confirmation & receipt email to customer
  */
@@ -123,35 +139,39 @@ async function sendOrderConfirmationEmail(order) {
 
     const itemsRows = items.map(item => `
       <tr style="border-bottom: 1px solid rgba(255,255,255,0.06);">
-        <td style="padding: 10px 0; color: #fff; font-weight: 600;">${item.name || 'Product'} <span style="color:#94a3b8; font-size:12px;">&times; ${item.qty || 1}</span></td>
-        <td style="padding: 10px 0; text-align: right; color: #c9a45c; font-weight: 700;">KES ${(Number(item.price || 0) * (item.qty || 1)).toLocaleString()}</td>
+        <td style="padding: 10px 0; color: #fff; font-weight: 600;">${escapeEmailHtml(item.name || 'Product')} <span style="color:#94a3b8; font-size:12px;">&times; ${Number(item.qty || 1)}</span></td>
+        <td style="padding: 10px 0; text-align: right; color: #c9a45c; font-weight: 700;">KES ${(Number(item.price || 0) * Number(item.qty || 1)).toLocaleString()}</td>
       </tr>
     `).join('');
+
+    const receiptCode = order.mpesa_receipt || 'PAID';
+    const methodLabel = formatPaymentMethodLabel(order.payment_method);
+    const totalPaid = Number(order.paid_amount ?? order.total ?? 0);
 
     const contentHtml = `
       <div style="text-align: center; margin-bottom: 24px;">
         <div style="display:inline-block; width:52px; height:52px; border-radius:50%; background:rgba(0,178,100,0.15); color:#00b264; line-height:52px; font-size:24px; font-weight:bold; margin-bottom:12px;">✓</div>
         <div style="font-size: 13px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.08em;">Official Store Receipt</div>
-        <div style="font-size: 20px; font-weight: 800; color: #ffffff; margin-top: 4px;">Thank you for your purchase, ${order.customer_name}!</div>
+        <div style="font-size: 20px; font-weight: 800; color: #ffffff; margin-top: 4px;">Thank you for your purchase, ${escapeEmailHtml(order.customer_name)}!</div>
       </div>
 
       <div class="meta-box" style="background: rgba(201,164,92,0.05); border: 1px solid rgba(201,164,92,0.25); border-radius: 12px; padding: 16px 20px;">
         <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
           <tr>
             <td style="padding: 4px 0; color: #94a3b8;">Order Reference:</td>
-            <td style="padding: 4px 0; text-align: right; font-weight: 700; color: #c9a45c; font-family: monospace; font-size: 14px;">${order.ref}</td>
+            <td style="padding: 4px 0; text-align: right; font-weight: 700; color: #c9a45c; font-family: monospace; font-size: 14px;">${escapeEmailHtml(order.ref)}</td>
           </tr>
           <tr>
-            <td style="padding: 4px 0; color: #94a3b8;">M-Pesa Receipt Code:</td>
-            <td style="padding: 4px 0; text-align: right; font-weight: 700; color: #10b981; font-family: monospace; font-size: 14px;">${order.mpesa_receipt || 'PAID'}</td>
+            <td style="padding: 4px 0; color: #94a3b8;">Transaction Receipt Code:</td>
+            <td style="padding: 4px 0; text-align: right; font-weight: 700; color: #10b981; font-family: monospace; font-size: 14px;">${escapeEmailHtml(receiptCode)}</td>
           </tr>
           <tr>
             <td style="padding: 4px 0; color: #94a3b8;">Payment Method:</td>
-            <td style="padding: 4px 0; text-align: right; color: #fff;">${order.payment_method === 'card' ? 'Credit / Debit Card' : 'Lipa na M-Pesa'}</td>
+            <td style="padding: 4px 0; text-align: right; color: #fff;">${escapeEmailHtml(methodLabel)}</td>
           </tr>
           <tr>
             <td style="padding: 4px 0; color: #94a3b8;">Delivery Destination:</td>
-            <td style="padding: 4px 0; text-align: right; color: #fff;">${order.address}, ${order.city}, ${order.county}</td>
+            <td style="padding: 4px 0; text-align: right; color: #fff;">${escapeEmailHtml(order.address)}, ${escapeEmailHtml(order.city)}, ${escapeEmailHtml(order.county)}</td>
           </tr>
         </table>
       </div>
@@ -166,7 +186,7 @@ async function sendOrderConfirmationEmail(order) {
           </tr>
           <tr style="border-top: 2px solid rgba(201,164,92,0.4);">
             <td style="padding: 14px 0 0; font-size: 16px; font-weight: 800; color: #ffffff;">Total Paid:</td>
-            <td style="padding: 14px 0 0; text-align: right; font-size: 18px; font-weight: 800; color: #c9a45c;">KES ${Number(order.total || 0).toLocaleString()}</td>
+            <td style="padding: 14px 0 0; text-align: right; font-size: 18px; font-weight: 800; color: #c9a45c;">KES ${totalPaid.toLocaleString()}</td>
           </tr>
         </table>
       </div>
@@ -181,10 +201,10 @@ async function sendOrderConfirmationEmail(order) {
     return await sendBrandedEmail({
       to: order.customer_email,
       subject: `Order Confirmed: ${order.ref} — Logic Tech`,
-      preheader: `Your order ${order.ref} has been confirmed. Receipt: ${order.mpesa_receipt || 'PAID'}`,
+      preheader: `Your order ${order.ref} has been confirmed. Receipt: ${receiptCode}`,
       headline: '',
       contentHtml,
-      textFallback: `Order Confirmed: ${order.ref}\nTotal: KES ${Number(order.total).toLocaleString()}\nM-Pesa Receipt: ${order.mpesa_receipt || 'PAID'}\nDelivery: ${order.address}, ${order.city}, ${order.county}`
+      textFallback: `Order Confirmed: ${order.ref}\nTotal Paid: KES ${totalPaid.toLocaleString()}\nReceipt: ${receiptCode}\nDelivery: ${order.address}, ${order.city}, ${order.county}`
     });
   } catch (err) {
     console.error('Failed to send order confirmation email:', err);
@@ -203,24 +223,25 @@ async function sendAdminOrderNotification(order) {
       ? JSON.parse(order.items_json)
       : (order.items || []);
 
-    const itemsSummary = items.map(i => `• ${i.name} (x${i.qty}) — KES ${(i.price * i.qty).toLocaleString()}`).join('<br>');
+    const itemsSummary = items.map(i => `• ${escapeEmailHtml(i.name)} (x${Number(i.qty || 1)}) — KES ${(Number(i.price || 0) * Number(i.qty || 1)).toLocaleString()}`).join('<br>');
+    const receiptCode = order.mpesa_receipt || 'VERIFIED';
 
     const contentHtml = `
       <div style="font-size: 18px; font-weight: 700; color: #10b981; margin-bottom: 12px;">
-        💰 New Paid Order Received: ${order.ref}
+        💰 New Verified Payment Received: ${escapeEmailHtml(order.ref)}
       </div>
       <p style="color: #cbd5e1; margin-bottom: 16px;">
-        A customer has completed payment. Please prepare items for dispatch.
+        A customer payment has passed integrity verification. Please prepare items for dispatch.
       </p>
 
       <div class="meta-box">
-        <strong>Customer:</strong> ${order.customer_name}<br>
-        <strong>Phone:</strong> <a href="tel:${order.customer_phone}" style="color:#c9a45c;">${order.customer_phone}</a> (<a href="https://wa.me/${String(order.customer_phone).replace(/\\D/g,'')}" style="color:#25D366;">WhatsApp</a>)<br>
-        <strong>Email:</strong> ${order.customer_email}<br>
-        <strong>Address:</strong> ${order.address}, ${order.city}, ${order.county}<br>
-        <strong>Amount Paid:</strong> KES ${Number(order.total).toLocaleString()}<br>
-        <strong>M-Pesa Receipt:</strong> <span style="color:#10b981; font-family:monospace; font-weight:bold;">${order.mpesa_receipt || 'VERIFIED'}</span><br>
-        <strong>Payment Method:</strong> ${order.payment_method}
+        <strong>Customer:</strong> ${escapeEmailHtml(order.customer_name)}<br>
+        <strong>Phone:</strong> <a href="tel:${escapeEmailHtml(order.customer_phone)}" style="color:#c9a45c;">${escapeEmailHtml(order.customer_phone)}</a> (<a href="https://wa.me/${String(order.customer_phone).replace(/\D/g,'')}" style="color:#25D366;">WhatsApp</a>)<br>
+        <strong>Email:</strong> ${escapeEmailHtml(order.customer_email)}<br>
+        <strong>Address:</strong> ${escapeEmailHtml(order.address)}, ${escapeEmailHtml(order.city)}, ${escapeEmailHtml(order.county)}<br>
+        <strong>Amount Verified:</strong> KES ${Number(order.paid_amount ?? order.total ?? 0).toLocaleString()}<br>
+        <strong>Receipt Code:</strong> <span style="color:#10b981; font-family:monospace; font-weight:bold;">${escapeEmailHtml(receiptCode)}</span><br>
+        <strong>Payment Method:</strong> ${escapeEmailHtml(formatPaymentMethodLabel(order.payment_method))} (${escapeEmailHtml(order.verified_by || order.payment_channel || 'verified')})
       </div>
 
       <div style="margin: 16px 0;">
@@ -229,8 +250,8 @@ async function sendAdminOrderNotification(order) {
       </div>
 
       <div style="margin-top: 24px;">
-        <a href="${process.env.PUBLIC_URL || 'https://logictech.co.ke'}/dashboard-admin.html#shop" class="btn">
-          View in Admin Dashboard &rarr;
+        <a href="${process.env.PUBLIC_URL || 'https://logictech.co.ke'}/dashboard-admin.html#payments" class="btn">
+          View in Payment Ledger &rarr;
         </a>
       </div>
     `;
@@ -240,7 +261,7 @@ async function sendAdminOrderNotification(order) {
       subject: `[PAID ORDER] ${order.ref} — KES ${Number(order.total).toLocaleString()} (${order.customer_name})`,
       preheader: `New paid order from ${order.customer_name}: KES ${Number(order.total).toLocaleString()}`,
       contentHtml,
-      textFallback: `New Paid Order: ${order.ref} by ${order.customer_name} for KES ${order.total}. Receipt: ${order.mpesa_receipt}`
+      textFallback: `New Paid Order: ${order.ref} by ${order.customer_name} for KES ${order.total}. Receipt: ${receiptCode}`
     });
   } catch (err) {
     console.error('Failed to send admin order notification:', err);

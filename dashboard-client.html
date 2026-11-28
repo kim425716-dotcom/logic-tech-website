@@ -3601,8 +3601,18 @@
       let items = [];
       try { items = JSON.parse(order.items_json || '[]'); } catch (_) {}
       const statusStyle = ORDER_STATUS_COLOR[order.status] || {};
-      const payStyle    = ORDER_STATUS_COLOR[order.payment_status] || {};
+      const payStyle    = ORDER_STATUS_COLOR[order.payment_status] || ORDER_STATUS_COLOR.pending;
       const fmtAmt = (v) => 'KES ' + Number(v).toLocaleString();
+      const method = (order.payment_method || 'mpesa').toLowerCase();
+      const receiptUrl = `receipt.html?ref=${encodeURIComponent(order.ref)}${order.access_token ? '&token=' + encodeURIComponent(order.access_token) : ''}`;
+      const payLabel = order.payment_status === 'paid'
+        ? '✓ Paid'
+        : (order.manual_verification_status === 'pending_review'
+            ? 'Verifying Code'
+            : (method === 'cash' ? 'Pay on Delivery' : (order.payment_status || 'pending')));
+      const receiptLabel = order.mpesa_receipt
+        ? escapeHtml(order.mpesa_receipt)
+        : (order.submitted_receipt ? 'Submitted: ' + escapeHtml(order.submitted_receipt) : (method === 'cash' ? 'Pay on Delivery' : ''));
 
       return `
         <div style="background:var(--navy-800,#17243d); border:1px solid rgba(255,255,255,0.07);
@@ -3618,19 +3628,25 @@
             </div>
             <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
               ${orderStatusPill(order.status, statusStyle)}
-              ${orderStatusPill(order.payment_status === 'paid' ? '✓ Paid' : order.payment_status, payStyle)}
+              ${orderStatusPill(payLabel, payStyle)}
+              ${order.payment_status === 'paid' && order.integrity?.valid ? orderStatusPill('✓ Integrity Seal', { bg: 'rgba(16,185,129,0.12)', color: '#10b981' }) : ''}
             </div>
           </div>
           <div style="font-size:0.82rem; color:var(--text-secondary); margin-bottom:0.75rem; display:flex; flex-wrap:wrap; gap:0.5rem 1.5rem;">
             <span><i class="fa-solid fa-box" style="color:var(--gold-primary);opacity:0.7;"></i> ${items.length} item${items.length !== 1 ? 's' : ''}</span>
             <span><i class="fa-solid fa-location-dot" style="color:var(--gold-primary);opacity:0.7;"></i> ${escapeHtml(order.city || '')}${order.county ? ', ' + escapeHtml(order.county) : ''}</span>
-            ${order.mpesa_receipt ? `<span><i class="fa-solid fa-receipt" style="color:var(--gold-primary);opacity:0.7;"></i> ${escapeHtml(order.mpesa_receipt)}</span>` : ''}
+            ${receiptLabel ? `<span><i class="fa-solid fa-receipt" style="color:var(--gold-primary);opacity:0.7;"></i> ${receiptLabel}</span>` : ''}
           </div>
           ${items.length ? `<div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:0.75rem; padding-left:0.25rem;">
             ${items.map(i => `<span style="margin-right:0.75rem;">• ${escapeHtml(i.name)} ×${i.qty}</span>`).join('')}
           </div>` : ''}
-          <div style="text-align:right; font-size:0.95rem; font-weight:700; color:var(--text-primary);">
-            ${fmtAmt(order.total)}
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+            <a href="${receiptUrl}" target="_blank" style="font-size:0.78rem; font-weight:600; color:var(--gold-primary,#c9a45c); text-decoration:none; display:inline-flex; align-items:center; gap:0.35rem;">
+              <i class="fa-solid fa-file-pdf"></i> Official PDF Receipt
+            </a>
+            <div style="font-size:0.95rem; font-weight:700; color:var(--text-primary);">
+              ${fmtAmt(order.paid_amount ?? order.total)}
+            </div>
           </div>
         </div>`;
     }

@@ -37,6 +37,38 @@ router.get('/stats', (_req, res) => {
   const totalFaqs = db.prepare('SELECT COUNT(*) AS count FROM faqs').get().count;
   const publishedFaqs = db.prepare('SELECT COUNT(*) AS count FROM faqs WHERE published = 1').get().count;
 
+  let shopMetrics = {
+    totalOrders: 0,
+    paidOrders: 0,
+    verifiedRevenueKes: 0,
+    pendingReviewCount: 0,
+    integrityAlerts: 0
+  };
+  try {
+    const orderRow = db.prepare(`
+      SELECT
+        COUNT(*) AS totalOrders,
+        SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END) AS paidOrders,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN COALESCE(paid_amount, total) ELSE 0 END), 0) AS verifiedRevenueKes,
+        SUM(CASE WHEN manual_verification_status = 'pending_review' THEN 1 ELSE 0 END) AS pendingReviewCount
+      FROM shop_orders
+    `).get();
+    const alertRow = db.prepare(`
+      SELECT COUNT(*) AS alertCount
+      FROM payment_transactions
+      WHERE integrity_ok = 0 OR status IN ('anomaly', 'rejected')
+    `).get();
+    shopMetrics = {
+      totalOrders: Number(orderRow?.totalOrders || 0),
+      paidOrders: Number(orderRow?.paidOrders || 0),
+      verifiedRevenueKes: Number(orderRow?.verifiedRevenueKes || 0),
+      pendingReviewCount: Number(orderRow?.pendingReviewCount || 0),
+      integrityAlerts: Number(alertRow?.alertCount || 0)
+    };
+  } catch (_e) {
+    // shop tables may not be initialized in standalone test contexts
+  }
+
   res.json({
     stats: {
       totalInquiries,
@@ -44,7 +76,8 @@ router.get('/stats', (_req, res) => {
       totalProjects,
       activeProjects,
       totalFaqs,
-      publishedFaqs
+      publishedFaqs,
+      ...shopMetrics
     }
   });
 });
