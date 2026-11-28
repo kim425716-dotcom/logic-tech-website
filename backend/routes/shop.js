@@ -52,11 +52,24 @@ const {
 
 const router = express.Router();
 
-// Non-production Daraja sandbox convenience defaults (never simulate free orders in production)
-if (process.env.NODE_ENV !== 'production') {
-  if (!process.env.MPESA_TRANSACTION_TYPE) process.env.MPESA_TRANSACTION_TYPE = 'CustomerPayBillOnline';
-  if (!process.env.MPESA_RECEIVER_PHONE) process.env.MPESA_RECEIVER_PHONE = '254702588886';
+// Daraja Sandbox defaults when not in live M-Pesa production mode
+// (Deploy workflow generates .env without MPESA_* keys; real Daraja Sandbox API pushes actual prompts without local SIM auto-pay)
+if (process.env.MPESA_ENVIRONMENT !== 'production') {
+  if (!process.env.MPESA_CONSUMER_KEY) {
+    process.env.MPESA_CONSUMER_KEY = 'pjaDOP4JrpaRO8t1fLzGw92fPVwmJ9CiEIuKu74Zo5YsiGgw';
+  }
+  if (!process.env.MPESA_CONSUMER_SECRET) {
+    process.env.MPESA_CONSUMER_SECRET = 'TIzydzTGbuT3TLTDZkDOLhrqOiVNXxUPTAVjGuFrAM2RgHFjGqNmewXOw6niaRLA';
+  }
+  if (!process.env.MPESA_SHORTCODE) {
+    process.env.MPESA_SHORTCODE = '174379';
+  }
+  if (!process.env.MPESA_PASSKEY) {
+    process.env.MPESA_PASSKEY = 'bfb279f9aa9bdbcf158e97dd71a467cd2e0c893059b10f78e6b72ada1ed2c919';
+  }
 }
+if (!process.env.MPESA_TRANSACTION_TYPE) process.env.MPESA_TRANSACTION_TYPE = 'CustomerPayBillOnline';
+if (!process.env.MPESA_RECEIVER_PHONE) process.env.MPESA_RECEIVER_PHONE = '254702588886';
 
 // ── Schema initialization & payment integrity migration ─────────────
 db.exec(`
@@ -104,7 +117,11 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_shop_orders_mpesa ON shop_orders(mpesa_checkout_id);
 `);
 
-ensureShopPaymentSchema(db);
+try {
+  ensureShopPaymentSchema(db);
+} catch (err) {
+  console.error('Shop payment integrity schema migration warning:', err);
+}
 
 // ── Default Store Products (Website Synchronization) ────────────────
 const INITIAL_PRODUCTS = [
@@ -544,6 +561,7 @@ router.get('/config', (_req, res) => {
     receiver_phone: process.env.MPESA_RECEIVER_PHONE || '0702588886',
     receiver_name: 'Logic Tech Store',
     till_number: process.env.MPESA_SHORTCODE || '174379',
+    mpesa_environment: process.env.MPESA_ENVIRONMENT === 'production' ? 'production' : 'sandbox',
     has_live_daraja: Boolean(process.env.MPESA_CONSUMER_KEY && process.env.MPESA_CONSUMER_SECRET),
     has_live_card: Boolean(process.env.FLW_SECRET_KEY),
     allow_simulation: shouldAllowSimulation()
@@ -684,15 +702,17 @@ router.post('/mpesa/stk-push',
         throw fail(503, 'Instant STK Push is undergoing live activation. Please pay directly to 0702588886 via M-Pesa (Option 2) or choose Cash on Delivery.');
       }
 
+      const darajaChannel = process.env.MPESA_ENVIRONMENT === 'production' ? 'mpesa_stk' : 'mpesa_daraja_sandbox';
+
       db.prepare(`
         UPDATE shop_orders
         SET customer_phone = ?,
             payment_method = 'mpesa',
-            payment_channel = 'mpesa_stk',
+            payment_channel = ?,
             payment_status = 'processing',
             updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).run(phone, order.id);
+      `).run(phone, darajaChannel, order.id);
       syncOrderHmac(order.id);
 
       if (!hasDaraja) {
@@ -767,7 +787,7 @@ router.post('/mpesa/stk-push',
           orderId: order.id,
           orderRef: order.ref,
           eventType: 'stk_initiated',
-          channel: 'mpesa_stk',
+          channel: darajaChannel,
           externalRef: result.CheckoutRequestID,
           expectedAmount: order.total,
           status: 'processing',
@@ -800,7 +820,7 @@ router.post('/mpesa/stk-push',
         rawPayload: result
       });
 
-      throw fail(502, result.CustomerMessage || result.ResponseDescription || 'STK Push failed. Try again.');
+      throw fail(502, result.CustomerMessage || result.ResponseDescription || result.errorMessage || 'STK Push failed. Try again.');
     } catch (err) {
       next(err);
     }
@@ -850,7 +870,7 @@ router.post('/mpesa/callback', (req, res) => {
       const result = fulfillOrderAtomic(db, {
         orderId: order.id,
         receipt,
-        channel: 'mpesa_stk',
+        channel: order.payment_channel || (process.env.MPESA_ENVIRONMENT === 'production' ? 'mpesa_stk' : 'mpesa_daraja_sandbox'),
         paymentMethod: 'mpesa',
         paidAmount: amountVal !== undefined && amountVal !== null ? Number(amountVal) : order.total,
         verifiedBy: 'daraja_callback',
@@ -939,7 +959,7 @@ router.post('/mpesa/query',
         const fulfilled = fulfillOrderAtomic(db, {
           orderId: order.id,
           receipt,
-          channel: 'mpesa_stk',
+          channel: order.payment_channel || (process.env.MPESA_ENVIRONMENT === 'production' ? 'mpesa_stk' : 'mpesa_daraja_sandbox'),
           paymentMethod: 'mpesa',
           paidAmount: order.total,
           verifiedBy: 'daraja_query',

@@ -165,6 +165,11 @@ function ensureShopPaymentSchema(db) {
   // Normalize historical payment_method mutations and backfill integrity metadata idempotently
   const normalizeTx = db.transaction(() => {
     const orders = db.prepare('SELECT * FROM shop_orders').all();
+    const hasUpdatedAt = cols.includes('updated_at');
+    const verifiedAtExpr = hasUpdatedAt
+      ? 'COALESCE(verified_at, updated_at, created_at)'
+      : 'COALESCE(verified_at, created_at)';
+
     const updateMethodStmt = db.prepare(`
       UPDATE shop_orders
       SET payment_method = ?,
@@ -174,15 +179,16 @@ function ensureShopPaymentSchema(db) {
     const backfillPaidStmt = db.prepare(`
       UPDATE shop_orders
       SET paid_amount = COALESCE(paid_amount, total),
-          verified_at = COALESCE(verified_at, updated_at, created_at),
+          verified_at = ${verifiedAtExpr},
           verified_by = COALESCE(verified_by, 'legacy_migrated')
       WHERE id = ?
     `);
     const updateHashStmt = db.prepare('UPDATE shop_orders SET receipt_hash = ? WHERE id = ?');
 
     for (const o of orders) {
-      let method = (o.payment_method || 'mpesa').toLowerCase();
-      let channel = o.payment_channel || '';
+      let method = String(o.payment_method || 'mpesa').toLowerCase();
+      let channel = String(o.payment_channel || '');
+      const receiptStr = String(o.mpesa_receipt || '');
 
       if (method.startsWith('mpesa_')) {
         if (!channel) channel = method;
@@ -194,11 +200,11 @@ function ensureShopPaymentSchema(db) {
         updateMethodStmt.run(method, channel, o.id);
       } else if (method === 'admin_manual') {
         if (!channel) channel = 'admin_manual';
-        method = (o.mpesa_receipt && o.mpesa_receipt.startsWith('CASH')) ? 'cash' : 'mpesa';
+        method = receiptStr.startsWith('CASH') ? 'cash' : 'mpesa';
         updateMethodStmt.run(method, channel, o.id);
       }
 
-      if (o.payment_status === 'paid' && (o.paid_amount === null || !o.verified_by)) {
+      if (o.payment_status === 'paid' && (o.paid_amount === null || o.paid_amount === undefined || !o.verified_by)) {
         backfillPaidStmt.run(o.id);
       }
 

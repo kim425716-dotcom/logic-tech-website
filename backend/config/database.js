@@ -21,7 +21,7 @@ fs.mkdirSync(storagePath, { recursive: true });
 let db;
 if (Database) {
   try {
-    db = new Database(databasePath);
+    db = new Database(databasePath, { timeout: 10000 });
   } catch (_e) {
     db = null;
   }
@@ -45,7 +45,8 @@ if (!db) {
 }
 
 // ── Pragmas & Schema ────────────────────────────────────────────────
-db.pragma('journal_mode = WAL');
+try { db.pragma('busy_timeout = 10000'); } catch (_e) {}
+try { db.pragma('journal_mode = WAL'); } catch (_e) {}
 db.pragma('foreign_keys = ON');
 
 db.exec(`
